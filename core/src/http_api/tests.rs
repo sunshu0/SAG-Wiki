@@ -191,10 +191,10 @@ async fn authentication_keys_private_storage_and_stop_restore() {
     let r = f.get("/v1/status", secret).await;
     assert_eq!(r.status(), 200);
     assert!(r.headers().get("access-control-allow-origin").is_none());
-    assert_eq!(
-        r.json::<Value>().await.unwrap()["decision_configured"],
-        false
-    );
+    let status = r.json::<Value>().await.unwrap();
+    assert_eq!(status["decision_configured"], false);
+    assert_eq!(status["version"], sag_protocol::BUILD_VERSION);
+    assert_eq!(status["sag_version"], status["version"]);
     f.service
         .api
         .manage(

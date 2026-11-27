@@ -50,6 +50,8 @@
 
 `GET /v1/ask` 是使用同一 API Key 鉴权的探测接口。返回 `{"sag_version":"…"}`。它检查路由、Key 及其范围，调用时不执行问答或访问模型。
 
+现有的 `GET /v1/status` 同时返回 `sag_version` 和原有的 `version`，两者与问答接口报告的版本一致。
+
 ## 配置
 
 - 使用 `sag service serve --data-dir <数据目录>` 运行。API 是否启用、监听地址与端口、Key 和目录范围仍由 SAG 的本地管理功能配置。回答模型、用于深度检索的 Jev、内置工具开关沿用该数据目录的 SAG 配置。

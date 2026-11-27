@@ -717,7 +717,7 @@ async fn dispatch(
             let roots = tokio::task::spawn_blocking(move || access.status_roots(&store))
                 .await.map_err(ApiError::internal)??;
             Ok(
-                json!({"version":sag_protocol::BUILD_VERSION,"api":{"enabled":c.enabled,"running":true},"decision_configured":service.cli.status().map_err(ApiError::internal)?.jev_configured,"roots":roots}),
+                json!({"version":sag_protocol::BUILD_VERSION,"sag_version":sag_protocol::BUILD_VERSION,"api":{"enabled":c.enabled,"running":true},"decision_configured":service.cli.status().map_err(ApiError::internal)?.jev_configured,"roots":roots}),
             )
         }
         "/v1/folders" => {
