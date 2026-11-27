@@ -73,6 +73,7 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_Storage_FileSystem"] }
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 tempfile = "3"
 
 # Keep file integrity checks fast in development builds too.

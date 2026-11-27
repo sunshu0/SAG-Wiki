@@ -1,6 +1,9 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+#[path = "ask_tests.rs"]
+mod ask_tests;
+
 struct Fixture {
     dir: tempfile::TempDir,
     service: Arc<Service>,

@@ -66,6 +66,7 @@ pub struct SagTools {
     pub scope: Vec<String>,
     pub references: Vec<String>,
     pub enabled: Vec<String>,
+    pub(crate) api_scope: Option<crate::http_api::ask::ToolScope>,
     pub cancel: CancellationToken,
     pub progress: Arc<dyn Fn(&str, usize) + Send + Sync>,
 }
@@ -129,6 +130,9 @@ fn context_lines() -> usize {
 
 impl SagTools {
     fn selected_paths(&self, requested: Option<&str>) -> Result<Vec<PathBuf>> {
+        if let Some(files) = self.api_files(requested)? {
+            return Ok(files.into_iter().map(PathBuf::from).collect());
+        }
         let mut allowed: Vec<PathBuf> = if self.scope.is_empty() {
             self.store
                 .roots()?
@@ -159,6 +163,9 @@ impl SagTools {
         } else {
             Ok(roots)
         }
+    }
+    fn api_files(&self, requested: Option<&str>) -> Result<Option<Vec<String>>> {
+        self.api_scope.as_ref().map_or(Ok(None), |scope| scope.files(&self.store, requested))
     }
     fn selected_file_paths(&self, requested: Option<&str>) -> Result<Vec<PathBuf>> {
         let mut paths = self.scope.iter()
@@ -193,6 +200,9 @@ impl SagTools {
         let excluded = self.store.excluded_directories()?;
         let projects = self.store.roots()?;
         for root in paths {
+            if let Some(scope) = &self.api_scope {
+                scope.check_file(&self.store, &root)?;
+            }
             let source = self.store.conversion_source(&root)?;
             let project = projects.iter().find(|project| source.as_ref().unwrap_or(&root).starts_with(&project.path)).context("目录已从知识库移除")?;
             let mut ignore = ignore_rules::matcher(Path::new(&project.path));
@@ -220,6 +230,9 @@ impl SagTools {
                     continue;
                 }
                 if entry.file_type().is_symlink() { continue; }
+                if let Some(scope) = &self.api_scope {
+                    scope.check_file(&self.store, entry.path())?;
+                }
                 if !visit(entry.path(), &base, entry.metadata()?)? {
                     return Ok(());
                 }
@@ -294,11 +307,18 @@ impl SagTools {
         if args.length == 0 {
             bail!("length 必须大于 0")
         }
-        let path = self.selected_paths(Some(&args.path))?.remove(0);
+        let path = self.selected_paths(Some(&args.path))?.into_iter().next().context("找不到可读文件")?;
+        if let Some(scope) = &self.api_scope {
+            anyhow::ensure!(!Path::new(&args.path).is_dir(), "read 需要文件路径");
+            scope.check_file(&self.store, &path)?;
+        }
         if !path.is_file() {
             bail!("read 需要文件路径")
         }
         let document = self.store.document(&path)?;
+        if let Some(scope) = &self.api_scope {
+            scope.check_file(&self.store, Path::new(&document.path))?;
+        }
         let total = document.body.chars().count();
         if args.offset > total {
             bail!("offset 超过文件字符数 {total}")
@@ -359,6 +379,9 @@ impl SagTools {
                 allowed = text::indexable_ranges(body, path);
                 allowed.iter().any(|&(start, end)| regex.is_match(&body[start..end]))
             })? else { return Ok(true); };
+            if let Some(scope) = &self.api_scope {
+                scope.check_file(&self.store, Path::new(&document.path))?;
+            }
             let lines = text::Lines::new(&document.body);
             let starts=lines.spans.iter().map(|(start,_)|*start).collect::<Vec<_>>();
             for (allowed_start, allowed_end) in allowed {
@@ -416,7 +439,15 @@ impl SagTools {
             if args.query.trim().is_empty() || args.query.chars().count() > 2000 {
                 bail!("检索问题不能为空或超过 2000 字符")
             }
-            let selected_paths = if files_only {
+            let this = self.clone();
+            let requested = args.path.clone();
+            let api_files = if self.api_scope.is_some() {
+                tokio::task::spawn_blocking(move || this.api_files(requested.as_deref())).await??
+            } else { None };
+            let files_only = files_only || api_files.is_some();
+            let selected_paths = if let Some(files) = api_files {
+                files.into_iter().map(PathBuf::from).collect()
+            } else if files_only {
                 self.selected_file_paths(args.path.as_deref())?
             } else {
                 self.selected_paths(args.path.as_deref())?
@@ -463,6 +494,11 @@ impl SagTools {
                     let query = &args.query;
                     let http = &http;
                     async move {
+                        if let Some(scope) = &self.api_scope {
+                            for candidate in candidates.iter().chain(&evidence) {
+                                scope.check_file(&self.store, Path::new(&candidate.path))?;
+                            }
+                        }
                         models::score_with_runtime(
                             http,
                             &self.settings.jev,
@@ -483,7 +519,13 @@ impl SagTools {
             .await?;
             let mut locations = vec![];
             for (index, candidate) in output.results.iter().enumerate() {
+                if let Some(scope) = &self.api_scope {
+                    scope.check_file(&self.store, Path::new(&candidate.path))?;
+                }
                 let document = self.store.document(Path::new(&candidate.path))?;
+                if let Some(scope) = &self.api_scope {
+                    scope.check_file(&self.store, Path::new(&document.path))?;
+                }
                 if document.hash != candidate.hash {
                     bail!("文件已修改，请重新搜索：{}", candidate.path)
                 }
@@ -573,6 +615,7 @@ pub(crate) mod tests {
         let store = Arc::new(Store::open(&dir.path().join("test.sqlite")).unwrap());
         store.add_root(&root).unwrap();
         let tools = SagTools {
+            api_scope: None,
             store,
             http: Arc::new(crate::model_http::ModelHttp::default()),
             data_dir: dir.path().to_owned(),

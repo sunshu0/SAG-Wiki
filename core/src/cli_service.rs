@@ -430,6 +430,7 @@ impl CliService {
                 }
                 self.release_preparation()?;
                 let tools = SagTools {
+                    api_scope: None,
                     store: self.store.clone(), http: self.model_http.clone(), data_dir: self.data.clone(),
                     settings: self.store.settings()?, scope: scopes, references: vec![],
                     enabled: vec![], cancel: cancel.clone(), progress: Arc::new(|_, _| {}),
@@ -469,6 +470,7 @@ impl CliService {
                         return Ok(Response::Search(SearchOutput { protocol_version: VERSION, scope, results: vec![], truncated: false }));
                     }
                     let tools = SagTools {
+                        api_scope: None,
                         store: self.store.clone(),
                         http: self.model_http.clone(),
                         data_dir: self.data.clone(),

@@ -1,4 +1,5 @@
 use crate::indexer::IndexRequest;
+use crate::http_api::ask::ApiExecution;
 use crate::store::Store;
 use crate::{
     agent, cli_service, explore, indexer, mcp, models, retrieval, sag_mcp, store, text, types::*,
@@ -766,8 +767,9 @@ async fn run_query(
     query: Query,
     state: &Arc<Service>,
     app: &EventSink,
+    api: Option<&ApiExecution>,
 ) -> CommandResult<QueryOutput> {
-    let _access = if matches!(query.kind.as_str(), "ask" | "ask_help") { Some(state.conversation_access.read().await) } else { None };
+    let _access = if api.is_none() && matches!(query.kind.as_str(), "ask" | "ask_help") { Some(state.conversation_access.read().await) } else { None };
     let state = state.clone();
     let cancel = app.cancel.child_token();
     state
@@ -782,7 +784,7 @@ async fn run_query(
             _ = cancel.cancelled() => return Err(anyhow::anyhow!("已停止")),
             guard = lock.lock() => guard,
         };
-        execute_query(&query, &state, &app, &cancel).await
+        execute_query(&query, &state, &app, &cancel, api).await
     }
     .await;
     state
@@ -797,6 +799,7 @@ async fn execute_query(
     state: &Arc<Service>,
     app: &EventSink,
     cancel: &CancellationToken,
+    api: Option<&ApiExecution>,
 ) -> anyhow::Result<QueryOutput> {
     use anyhow::{bail, Context};
     let started = std::time::Instant::now();
@@ -852,7 +855,7 @@ async fn execute_query(
             None => Conversation {
                 id: q.id.clone(),
                 title: q.question.chars().take(30).collect(),
-                messages: vec![],
+                messages: api.map_or_else(Vec::new, |options| options.history.clone()),
                 updated: store::now(),
                 deleted: false,
             },
@@ -894,12 +897,15 @@ async fn execute_query(
             context: None,
             note_path: None,
         });
-        state.store.put_conversation(c)?;
-        emit(app, "history-changed", ());
+        if api.is_none() {
+            state.store.put_conversation(c)?;
+            emit(app, "history-changed", ());
+        }
     }
     let result = async {
         let notify =
             |stage: &str, delta: Option<agent::AnswerDelta<'_>>, count, tool: Option<(&ToolCallRecord, bool)>| {
+                if api.is_some() { return; }
                 let (delta, reasoning_delta, reasoning_block, replace) = match delta {
                     Some(agent::AnswerDelta::Append(text)) => (Some(text.into()), None, None, false),
                     Some(agent::AnswerDelta::Replace(text)) => (Some(text.into()), None, None, true),
@@ -1005,7 +1011,7 @@ async fn execute_query(
             let servers = profile
                 .mcp_servers
                 .iter()
-                .filter(|_| !app.owner.starts_with("web:"))
+                .filter(|_| api.is_none() && !app.owner.starts_with("web:"))
                 .map(|id| {
                     let server = settings
                         .mcp_servers
@@ -1030,12 +1036,16 @@ async fn execute_query(
             )
             .await?;
             if profile.sag2_enabled {
-                let enabled = profile
+                let mut enabled = profile
                     .mcp_tools
                     .get(sag_mcp::ID)
                     .cloned()
                     .unwrap_or_else(|| sag_mcp::NAMES.iter().map(|name| (*name).into()).collect());
+                if api.is_some() {
+                    enabled.retain(|tool| matches!(tool.as_str(), "search" | "read" | "list" | "grep"));
+                }
                 if !enabled.is_empty() {
+                    let interactive = api.is_none();
                     let app = (*app).clone();
                     let query_id = q.id.clone();
                     mcp.attach_sag(sag_mcp::SagTools {
@@ -1046,8 +1056,10 @@ async fn execute_query(
                         scope: q.scope.clone(),
                         references: q.references.clone(),
                         enabled,
+                        api_scope: api.map(|options| options.tool_scope.clone()),
                         cancel: cancel.clone(),
                         progress: Arc::new(move |stage, count| {
+                            if !interactive { return; }
                             emit(
                                 &app,
                                 "query-progress",
@@ -1088,7 +1100,11 @@ async fn execute_query(
                     mcp: Some(&mcp),
                 },
                 |_| async { anyhow::bail!("本地工具应通过内置 SAG MCP 调用") },
-                |tool, arguments| request_tool_approval(state, app, &q.id, tool, arguments, cancel),
+                |tool, arguments| async {
+                    if api.is_some() { Ok(false) } else {
+                        request_tool_approval(state, app, &q.id, tool, arguments, cancel).await
+                    }
+                },
                 notify,
             )
             .await?;
@@ -1097,8 +1113,10 @@ async fn execute_query(
                 Some(started.elapsed().as_millis() as u64);
             let results = message.evidence.clone();
             c.updated = store::now();
-            state.store.put_conversation(c)?;
-            emit(app, "history-changed", ());
+            if api.is_none() {
+                state.store.put_conversation(c)?;
+                emit(app, "history-changed", ());
+            }
             Ok(retrieval::SearchOutput { results, trace })
         } else {
             let jev_key = models::jev_secret(&state.data_dir, &settings.jev)?;
@@ -1156,8 +1174,10 @@ async fn execute_query(
                     context.elapsed_ms = Some(started.elapsed().as_millis() as u64);
                 }
                 c.updated = store::now();
-                state.store.put_conversation(c)?;
-                emit(app, "history-changed", ());
+                if api.is_none() {
+                    state.store.put_conversation(c)?;
+                    emit(app, "history-changed", ());
+                }
             }
             Err(e)
         }
@@ -1190,6 +1210,16 @@ fn load_image(path: String, state: &Arc<Service>) -> CommandResult<String> {
 }
 
 impl Service {
+    pub(crate) async fn run_api_query(
+        self: &Arc<Self>, query: Query, options: &ApiExecution, cancel: CancellationToken,
+    ) -> CommandResult<QueryOutput> {
+        let app = EventSink {
+            owner: format!("api-ask:{}", query.id), request_id: None,
+            cancel, bus: self.events.clone(),
+        };
+        run_query(query, self, &app, Some(options)).await
+    }
+
     pub fn open(data: PathBuf) -> anyhow::Result<Arc<Self>> {
         std::fs::create_dir_all(&data)?;
         let store = Arc::new(Store::open(&data.join("sag.sqlite"))?);
@@ -1809,7 +1839,7 @@ impl Service {
             Op::ReplaceMessages { id, messages } => {
                 Out::Conversation(replace_messages(id, messages, self, app).await?)
             }
-            Op::RunQuery { query } => Out::Query(run_query(query, self, app).await?),
+            Op::RunQuery { query } => Out::Query(run_query(query, self, app, None).await?),
             Op::FoldDocument { id, document } => {
                 let _access = self.conversation_access.read().await;
                 let cancel = app.cancel.child_token();

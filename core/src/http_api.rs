@@ -32,6 +32,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 mod access;
+pub(crate) mod ask;
 use access::KeyScope;
 mod mcp;
 mod web;
@@ -690,6 +691,8 @@ async fn dispatch(
     let path = request.uri().path();
     let expected = match path {
         "/v1/search" => hyper::Method::POST,
+        "/v1/ask" if request.method() == hyper::Method::GET => hyper::Method::GET,
+        "/v1/ask" => hyper::Method::POST,
         "/v1/folders" | "/v1/status" => hyper::Method::GET,
         _ => {
             return Err(ApiError::new(
@@ -707,6 +710,7 @@ async fn dispatch(
         ));
     }
     match path {
+        "/v1/ask" => ask::handle(request, service, access, cancel, started, id).await,
         "/v1/status" => {
             let c = service.api.config.lock().unwrap().clone();
             let store = service.store.clone();
@@ -964,6 +968,7 @@ async fn search(
         .map_err(ApiError::internal)?
     } else {
         let tools = SagTools {
+            api_scope: None,
             store: service.store.clone(),
             http: service.model_http(),
             data_dir: service.data_dir.clone(),
