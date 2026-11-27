@@ -31,6 +31,8 @@ pub(crate) struct ToolScope {
 
 struct ExactScope {
     files: BTreeMap<PathBuf, Source>,
+    originals: BTreeMap<PathBuf, PathBuf>,
+    roots: Vec<PathBuf>,
     selection: Vec<Selection>,
 }
 
@@ -48,6 +50,12 @@ enum Selection {
 }
 
 impl Selection {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Directory { indexed, .. } | Self::File(indexed) => indexed,
+        }
+    }
+
     fn matches(&self, file: &Path, source: &Source) -> bool {
         match self {
             Self::Directory { indexed, canonical } => {
@@ -68,7 +76,8 @@ fn denied() -> anyhow::Error {
 
 impl ToolScope {
     fn new(access: KeyScope, store: &Store, requested: &[String]) -> Result<Self, ApiError> {
-        let unrestricted = access.validate(store)?.is_none();
+        let grants = access.validate(store)?;
+        let unrestricted = grants.is_none();
         if unrestricted && requested.is_empty() {
             return Ok(Self {
                 access,
@@ -87,6 +96,12 @@ impl ToolScope {
         };
         let mut exact = ExactScope {
             files: BTreeMap::new(),
+            originals: BTreeMap::new(),
+            roots: grants
+                .unwrap_or_default()
+                .into_iter()
+                .map(PathBuf::from)
+                .collect(),
             selection: vec![],
         };
         for path in paths {
@@ -119,6 +134,12 @@ impl ToolScope {
                 .retain(|path, source| selection.iter().any(|item| item.matches(path, source)));
             exact.selection = selection;
         }
+        exact.originals = exact
+            .files
+            .iter()
+            .filter(|(output, source)| **output != source.indexed)
+            .map(|(output, source)| (source.indexed.clone(), output.clone()))
+            .collect();
         access.validate(store)?;
         Ok(Self {
             access,
@@ -180,6 +201,85 @@ impl ToolScope {
         self.access
             .check_document(store, source)
             .map_err(|_| denied())
+    }
+
+    pub(crate) fn walk_roots(
+        &self,
+        store: &Store,
+        requested: Option<&str>,
+    ) -> Result<Option<Vec<PathBuf>>> {
+        let Some(exact) = &self.exact else {
+            return Ok(None);
+        };
+        self.access.validate(store).map_err(|_| denied())?;
+        exact.validate_directories(store)?;
+        if let Some(path) = requested {
+            let selection = exact
+                .select(&self.access, store, path)
+                .map_err(|_| denied())?;
+            return Ok(Some(vec![selection.path().into()]));
+        }
+        let mut paths = if exact.selection.is_empty() {
+            exact.roots.clone()
+        } else {
+            exact
+                .selection
+                .iter()
+                .map(|item| item.path().to_owned())
+                .collect()
+        };
+        paths.sort();
+        let mut roots: Vec<PathBuf> = vec![];
+        for path in paths {
+            if !roots.iter().any(|root| path.starts_with(root)) {
+                roots.push(path);
+            }
+        }
+        Ok(Some(roots))
+    }
+
+    // Only directories leading to known files, and known files, reach the visitor.
+    pub(crate) fn walk_visible(&self, store: &Store, path: &Path, directory: bool) -> Result<bool> {
+        let Some(exact) = &self.exact else {
+            return Ok(true);
+        };
+        if directory {
+            let contains =
+                |first: Option<&PathBuf>| first.is_some_and(|entry| entry.starts_with(path));
+            let below = contains(
+                exact
+                    .files
+                    .range(path.to_owned()..)
+                    .next()
+                    .map(|(file, _)| file),
+            ) || contains(
+                exact
+                    .originals
+                    .range(path.to_owned()..)
+                    .next()
+                    .map(|(file, _)| file),
+            );
+            if below {
+                self.access.validate(store).map_err(|_| denied())?;
+                exact.validate_directories(store)?;
+                self.access
+                    .check_document(store, path)
+                    .map_err(|_| denied())?;
+                ensure!(
+                    store
+                        .indexed_path(path)
+                        .is_ok_and(|indexed| indexed == path),
+                    denied()
+                );
+            }
+            return Ok(below);
+        }
+        match exact.originals.get(path) {
+            Some(output) => self.check_file(store, output)?,
+            None if exact.files.contains_key(path) => self.check_file(store, path)?,
+            None => return Ok(false),
+        }
+        Ok(true)
     }
 
     fn check_citation(&self, store: &Store, candidate: &Candidate) -> Result<()> {
@@ -259,7 +359,7 @@ enum Role {
 }
 
 impl AskRequest {
-    fn into_query(self, id: &str, model: &str) -> Result<(Query, Vec<Message>), ApiError> {
+    fn into_query(&self, id: &str, model: &str) -> Result<(Query, Vec<Message>), ApiError> {
         let question = self.question.trim();
         if question.is_empty() || question.chars().count() > 2000 {
             return Err(ApiError::bad("question 需为 1–2000 个字符"));
@@ -328,6 +428,36 @@ fn timeout() -> Duration {
     )
 }
 
+pub(super) fn concurrency_limit() -> usize {
+    std::env::var("SAG_ASK_MAX_CONCURRENT")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .filter(|count| (1..=64).contains(count))
+        .unwrap_or(3)
+}
+
+pub(crate) const NO_KNOWLEDGE_TOOLS: &str = "请为 SAG 问答模型启用至少一个知识库工具";
+
+pub(crate) fn knowledge_tools_available(profile: &crate::types::ModelProfile) -> bool {
+    profile.sag2_enabled
+        && profile
+            .mcp_tools
+            .get(crate::sag_mcp::ID)
+            .is_none_or(|tools| {
+                tools
+                    .iter()
+                    .any(|name| matches!(name.as_str(), "search" | "read" | "list" | "grep"))
+            })
+}
+
+fn knowledge_tools_not_configured() -> ApiError {
+    ApiError::new(
+        StatusCode::CONFLICT,
+        "knowledge_tools_not_configured",
+        NO_KNOWLEDGE_TOOLS,
+    )
+}
+
 pub(super) async fn handle(
     request: Request<Incoming>,
     service: Arc<Service>,
@@ -382,19 +512,6 @@ async fn handle_with_timeout(
         if input.scope.len() > 100 {
             return Err(ApiError::bad("scope 最多包含 100 个路径"));
         }
-        let store = service.store.clone();
-        let paths = input.scope.clone();
-        let permit = service
-            .requests
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| ApiError::stopped())?;
-        let (tool_scope, permit) = tokio::task::spawn_blocking(move || {
-            Ok::<_, ApiError>((ToolScope::new(access, &store, &paths)?, permit))
-        })
-        .await
-        .map_err(|_| ask_failed())??;
         let settings = service.store.settings().map_err(|_| ask_failed())?;
         let model = settings.answer.model.as_str();
         let (query, history) = input.into_query(id, model)?;
@@ -407,6 +524,32 @@ async fn handle_with_timeout(
                 "请配置 SAG 问答模型",
             ));
         }
+        if settings
+            .model_profiles
+            .get(model)
+            .is_some_and(|profile| !knowledge_tools_available(profile))
+        {
+            return Err(knowledge_tools_not_configured());
+        }
+        let store = service.store.clone();
+        let paths = input.scope;
+        let permit = service
+            .api
+            .ask_slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| {
+                ApiError::new(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "ask_busy",
+                    "SAG 问答并发已满，请稍后再试",
+                )
+            })?;
+        let (tool_scope, permit) = tokio::task::spawn_blocking(move || {
+            Ok::<_, ApiError>((ToolScope::new(access, &store, &paths)?, permit))
+        })
+        .await
+        .map_err(|_| ask_failed())??;
         let execution = ApiExecution {
             history,
             tool_scope,
@@ -416,7 +559,9 @@ async fn handle_with_timeout(
         // The worker retains the permit until cooperative cancellation has unwound RunQuery.
         tokio::spawn(async move {
             let _permit = permit;
-            let output = service.run_api_query(query, &execution, cancel.clone()).await.map_err(|_| ask_failed())?;
+            let output = service.run_api_query(query, &execution, cancel.clone()).await.map_err(|error| {
+                if error == NO_KNOWLEDGE_TOOLS { knowledge_tools_not_configured() } else { ask_failed() }
+            })?;
             if cancel.is_cancelled() {
                 return Err(ApiError::stopped());
             }
@@ -427,7 +572,7 @@ async fn handle_with_timeout(
                     ApiError::new(StatusCode::FORBIDDEN, "scope_unavailable", "原文的访问范围已变化")
                 })?;
                 let mut citation = json!({"n": index + 1, "title": item.title, "path": item.path,
-                    "start_line": item.start_line, "end_line": item.end_line, "excerpt": item.content});
+                    "start_line": item.start_line, "end_line": item.end_line});
                 if !item.heading.is_empty() {
                     citation["heading"] = json!(item.heading);
                 }
@@ -446,6 +591,7 @@ async fn handle_with_timeout(
                 }
                 if !usage.is_empty() { response["usage"] = Value::Object(usage); }
             }
+            add_excerpts(&mut response, message.evidence.iter().map(|item| item.content.as_str()), sag_protocol::MAX_RESPONSE as usize)?;
             Ok(response)
         }).await.map_err(|_| ask_failed())?
     };
@@ -460,4 +606,72 @@ fn ask_failed() -> ApiError {
         "ask_failed",
         "SAG 原生问答失败，请检查模型配置",
     )
+}
+
+fn add_excerpts<'a>(
+    response: &mut Value,
+    excerpts: impl IntoIterator<Item = &'a str>,
+    limit: usize,
+) -> Result<(), ApiError> {
+    let base = serde_json::to_vec(response)
+        .map_err(|_| ask_failed())?
+        .len();
+    let mut remaining = limit.checked_sub(base).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_GATEWAY,
+            "ask_response_too_large",
+            "SAG 回答及引用信息超过响应大小限制",
+        )
+    })?;
+    let citations = response["citations"]
+        .as_array_mut()
+        .ok_or_else(ask_failed)?;
+    const FIELD_BYTES: usize = ",\"excerpt\":".len();
+    for (citation, excerpt) in citations.iter_mut().zip(excerpts) {
+        let mut allowance = remaining.saturating_sub(FIELD_BYTES + 2);
+        let mut end = 0;
+        // JSON adds one byte per ASCII escape, or five for a Unicode control escape.
+        for (offset, character) in excerpt.char_indices() {
+            let bytes = match character {
+                '"' | '\\' | '\u{08}' | '\u{0C}' | '\n' | '\r' | '\t' => 2,
+                '\u{00}'..='\u{1f}' => 6,
+                _ => character.len_utf8(),
+            };
+            if bytes > allowance {
+                break;
+            }
+            allowance -= bytes;
+            end = offset + character.len_utf8();
+        }
+        if end > 0 {
+            citation["excerpt"] = json!(&excerpt[..end]);
+            remaining = allowance;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn response_limit_keeps_citation_numbers_and_counts_json_escaping() {
+        let mut response = json!({"answer":"结论 [1]、[2]","citations":[{"n":1},{"n":2}]});
+        let encoded = serde_json::to_vec(&response).unwrap().len();
+        let cap = encoded + 13 + 13 + 1;
+        add_excerpts(&mut response, ["文\"\\\u{01}再长一点", "x"], cap).unwrap();
+        assert_eq!(response["citations"][0]["excerpt"], "文\"\\\u{01}");
+        assert_eq!(response["citations"][1]["n"], 2);
+        assert!(response["citations"][1].get("excerpt").is_none());
+        assert!(serde_json::to_vec(&response).unwrap().len() <= cap);
+    }
+
+    #[test]
+    fn response_limit_rejects_oversize_answer_even_without_excerpts() {
+        let mut response = json!({"answer":"答".repeat(20),"citations":[]});
+        let error = add_excerpts(&mut response, std::iter::empty(), 30).unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(error.code, "ask_response_too_large");
+    }
 }

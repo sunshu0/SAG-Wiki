@@ -95,6 +95,7 @@ pub struct ApiService {
     running: Mutex<Option<Running>>,
     last_error: Mutex<Option<String>>,
     gate: tokio::sync::Mutex<()>,
+    ask_slots: Arc<Semaphore>,
 }
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().context("缺少配置目录")?)?;
@@ -199,6 +200,7 @@ impl ApiService {
             running: Mutex::new(None),
             last_error: Mutex::new(None),
             gate: tokio::sync::Mutex::new(()),
+            ask_slots: Arc::new(Semaphore::new(ask::concurrency_limit())),
         }))
     }
     fn save(&self, config: Config) -> Result<()> {

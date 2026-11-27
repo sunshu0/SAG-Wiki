@@ -130,9 +130,6 @@ fn context_lines() -> usize {
 
 impl SagTools {
     fn selected_paths(&self, requested: Option<&str>) -> Result<Vec<PathBuf>> {
-        if let Some(files) = self.api_files(requested)? {
-            return Ok(files.into_iter().map(PathBuf::from).collect());
-        }
         let mut allowed: Vec<PathBuf> = if self.scope.is_empty() {
             self.store
                 .roots()?
@@ -164,8 +161,21 @@ impl SagTools {
             Ok(roots)
         }
     }
+    fn with_api_scope<T>(&self, check: impl FnOnce(&crate::http_api::ask::ToolScope) -> Result<T>) -> Result<Option<T>> {
+        self.api_scope.as_ref().map(check).transpose()
+    }
     fn api_files(&self, requested: Option<&str>) -> Result<Option<Vec<String>>> {
-        self.api_scope.as_ref().map_or(Ok(None), |scope| scope.files(&self.store, requested))
+        Ok(self.with_api_scope(|scope| scope.files(&self.store, requested))?.flatten())
+    }
+    fn walk_roots(&self, requested: Option<&str>) -> Result<Vec<PathBuf>> {
+        match self.with_api_scope(|scope| scope.walk_roots(&self.store, requested))?.flatten() {
+            Some(paths) => Ok(paths),
+            None => self.selected_paths(requested),
+        }
+    }
+    fn guard_file(&self, path: &Path) -> Result<()> {
+        self.with_api_scope(|scope| scope.check_file(&self.store, path))?;
+        Ok(())
     }
     fn selected_file_paths(&self, requested: Option<&str>) -> Result<Vec<PathBuf>> {
         let mut paths = self.scope.iter()
@@ -200,9 +210,6 @@ impl SagTools {
         let excluded = self.store.excluded_directories()?;
         let projects = self.store.roots()?;
         for root in paths {
-            if let Some(scope) = &self.api_scope {
-                scope.check_file(&self.store, &root)?;
-            }
             let source = self.store.conversion_source(&root)?;
             let project = projects.iter().find(|project| source.as_ref().unwrap_or(&root).starts_with(&project.path)).context("目录已从知识库移除")?;
             let mut ignore = ignore_rules::matcher(Path::new(&project.path));
@@ -230,8 +237,10 @@ impl SagTools {
                     continue;
                 }
                 if entry.file_type().is_symlink() { continue; }
-                if let Some(scope) = &self.api_scope {
-                    scope.check_file(&self.store, entry.path())?;
+                let directory = entry.file_type().is_dir();
+                if self.with_api_scope(|scope| scope.walk_visible(&self.store, entry.path(), directory))? == Some(false) {
+                    if directory { walker.skip_current_dir(); }
+                    continue;
                 }
                 if !visit(entry.path(), &base, entry.metadata()?)? {
                     return Ok(());
@@ -262,7 +271,7 @@ impl SagTools {
         if args.length == 0 {
             bail!("length 必须大于 0")
         }
-        let paths = self.selected_paths(args.path.as_deref())?;
+        let paths = self.walk_roots(args.path.as_deref())?;
         let pattern = Self::pattern(args.pattern.as_deref())?;
         let mut items = vec![];
         let mut skipped = 0;
@@ -307,18 +316,18 @@ impl SagTools {
         if args.length == 0 {
             bail!("length 必须大于 0")
         }
-        let path = self.selected_paths(Some(&args.path))?.into_iter().next().context("找不到可读文件")?;
-        if let Some(scope) = &self.api_scope {
+        let path = if let Some(files) = self.api_files(Some(&args.path))? {
             anyhow::ensure!(!Path::new(&args.path).is_dir(), "read 需要文件路径");
-            scope.check_file(&self.store, &path)?;
-        }
+            PathBuf::from(files.into_iter().next().context("找不到可读文件")?)
+        } else {
+            self.selected_paths(Some(&args.path))?.remove(0)
+        };
+        self.guard_file(&path)?;
         if !path.is_file() {
             bail!("read 需要文件路径")
         }
         let document = self.store.document(&path)?;
-        if let Some(scope) = &self.api_scope {
-            scope.check_file(&self.store, Path::new(&document.path))?;
-        }
+        self.guard_file(Path::new(&document.path))?;
         let total = document.body.chars().count();
         if args.offset > total {
             bail!("offset 超过文件字符数 {total}")
@@ -361,7 +370,7 @@ impl SagTools {
         if args.query.is_empty() || args.query.chars().count() > TEXT_LIMIT || args.length == 0 {
             bail!("query 长度必须为 1–2000 字符，length 必须大于 0")
         }
-        let paths = self.selected_paths(args.path.as_deref())?;
+        let paths = self.walk_roots(args.path.as_deref())?;
         let pattern = Self::pattern(args.pattern.as_deref())?;
         let regex = regex::RegexBuilder::new(&regex::escape(&args.query))
             .case_insensitive(!args.case_sensitive)
@@ -379,9 +388,7 @@ impl SagTools {
                 allowed = text::indexable_ranges(body, path);
                 allowed.iter().any(|&(start, end)| regex.is_match(&body[start..end]))
             })? else { return Ok(true); };
-            if let Some(scope) = &self.api_scope {
-                scope.check_file(&self.store, Path::new(&document.path))?;
-            }
+            self.guard_file(Path::new(&document.path))?;
             let lines = text::Lines::new(&document.body);
             let starts=lines.spans.iter().map(|(start,_)|*start).collect::<Vec<_>>();
             for (allowed_start, allowed_end) in allowed {
@@ -494,10 +501,8 @@ impl SagTools {
                     let query = &args.query;
                     let http = &http;
                     async move {
-                        if let Some(scope) = &self.api_scope {
-                            for candidate in candidates.iter().chain(&evidence) {
-                                scope.check_file(&self.store, Path::new(&candidate.path))?;
-                            }
+                        for candidate in candidates.iter().chain(&evidence) {
+                            self.guard_file(Path::new(&candidate.path))?;
                         }
                         models::score_with_runtime(
                             http,
@@ -519,13 +524,9 @@ impl SagTools {
             .await?;
             let mut locations = vec![];
             for (index, candidate) in output.results.iter().enumerate() {
-                if let Some(scope) = &self.api_scope {
-                    scope.check_file(&self.store, Path::new(&candidate.path))?;
-                }
+                self.guard_file(Path::new(&candidate.path))?;
                 let document = self.store.document(Path::new(&candidate.path))?;
-                if let Some(scope) = &self.api_scope {
-                    scope.check_file(&self.store, Path::new(&document.path))?;
-                }
+                self.guard_file(Path::new(&document.path))?;
                 if document.hash != candidate.hash {
                     bail!("文件已修改，请重新搜索：{}", candidate.path)
                 }

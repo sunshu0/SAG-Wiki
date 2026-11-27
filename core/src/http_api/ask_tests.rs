@@ -80,6 +80,33 @@ async fn ask(url: &str, key: &str, input: Value) -> reqwest::Response {
         .unwrap()
 }
 
+async fn report_tools(answer: TcpListener, calls: Vec<Value>) -> (Value, Vec<String>) {
+    let (stream, first) = next_request(&answer).await;
+    send_delta(stream, json!({"tool_calls":calls})).await;
+    let (stream, second) = next_request(&answer).await;
+    let replies: Vec<_> = second["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .map(|message| message["content"].as_str().unwrap().to_owned())
+        .collect();
+    let has_sources = replies.iter().any(|reply| {
+        serde_json::from_str::<Value>(reply).is_ok_and(|reply| {
+            reply["sources"]
+                .as_array()
+                .is_some_and(|items| !items.is_empty())
+        })
+    });
+    let answer = if has_sources {
+        "已检查资料 [1]。"
+    } else {
+        "已检查资料。"
+    };
+    send_delta(stream, json!({"content":answer})).await;
+    (first, replies)
+}
+
 #[tokio::test]
 async fn native_ask_auth_citations_history_and_exact_scope_for_all_knowledge_tools() {
     let f = Fixture::new().await;
@@ -193,6 +220,7 @@ async fn native_ask_auth_citations_history_and_exact_scope_for_all_knowledge_too
 async fn native_ask_rejects_scope_containing_any_folder_outside_key() {
     let f = Fixture::new().await;
     let key = scoped_key(&f, json!([f.a])).await;
+    let _unused_model = prepare_answer(&f, false).await;
     let response = ask(
         &f.url,
         key["key"].as_str().unwrap(),
@@ -204,6 +232,257 @@ async fn native_ask_rejects_scope_containing_any_folder_outside_key() {
         response.json::<Value>().await.unwrap()["error"]["code"],
         "path_not_allowed"
     );
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn native_ask_empty_scope_preserves_key_and_directory_walking() {
+    let f = Fixture::new().await;
+    let key = scoped_key(&f, json!([f.a])).await;
+    let calls = vec![
+        call_tool(0, "sag2_list", json!({"recursive":false})),
+        call_tool(1, "sag2_list", json!({"pattern":"sub/*.md"})),
+        call_tool(2, "sag2_list", json!({"path":f.b})),
+        call_tool(
+            3,
+            "sag2_grep",
+            json!({"query":"deploymarker","pattern":"sub/*.md"}),
+        ),
+        call_tool(4, "sag2_grep", json!({"query":"deploymarker","path":f.b})),
+        call_tool(5, "sag2_read", json!({"path":f.b.join("three.md")})),
+        call_tool(6, "sag2_search", json!({"path":f.b,"query":"deploymarker"})),
+        call_tool(7, "sag2_calculate", json!({"expression":"2+2"})),
+    ];
+    let model = tokio::spawn(report_tools(prepare_answer(&f, false).await, calls));
+    let response = ask(
+        &f.url,
+        key["key"].as_str().unwrap(),
+        json!({"question":"check files","scope":[]}),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let (first, replies) = model.await.unwrap();
+    let tool_names: Vec<_> = first["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["function"]["name"].as_str().unwrap())
+        .collect();
+    assert!(tool_names.contains(&"sag2_calculate") && tool_names.contains(&"sag2_getTime"));
+    let shallow: Value = serde_json::from_str(&replies[0]).unwrap();
+    let items = shallow["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert!(items.iter().any(|item| item["type"] == "directory"
+        && Path::new(item["path"].as_str().unwrap()) == f.a.join("sub")));
+    assert!(replies[0].contains("one.md") && !replies[0].contains("two.md"));
+    assert!(replies[1].contains("two.md") && !replies[1].contains("one.md"));
+    assert!(replies[3].contains("nested steps") && !replies[3].contains("release steps"));
+    for index in [2, 4, 5, 6] {
+        assert!(replies[index].contains("该路径不在 API Key 允许的索引范围内"));
+    }
+    assert!(replies
+        .iter()
+        .all(|reply| !reply.contains("three.md") && !reply.contains("other steps")));
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn native_ask_scope_resolves_parent_and_case_without_widening() {
+    let f = Fixture::new().await;
+    let key = scoped_key(&f, json!([f.a.join("sub")])).await;
+    let secret = key["key"].as_str().unwrap();
+    let listener = prepare_answer(&f, false).await;
+    let outside = f.a.join("sub/../one.md");
+    assert_eq!(
+        ask(
+            &f.url,
+            secret,
+            json!({"question":"escape","scope":[outside]})
+        )
+        .await
+        .status(),
+        403
+    );
+    let cased = f.a.join("SUB/TWO.MD");
+    let normalized_inside = f.a.join("sub/../sub/two.md");
+    let model = tokio::spawn(async move {
+        loop {
+            let (stream, _) = next_request(&listener).await;
+            send_delta(stream, json!({"content":"已检查。"})).await;
+        }
+    });
+    for path in [normalized_inside, cased] {
+        let accepted = f
+            .service
+            .store
+            .indexed_path(&path)
+            .is_ok_and(|file| file == f.a.join("sub/two.md"));
+        let status = ask(
+            &f.url,
+            secret,
+            json!({"question":"verify path","scope":[path]}),
+        )
+        .await
+        .status();
+        assert_eq!(status, if accepted { 200 } else { 403 });
+    }
+    model.abort();
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn native_ask_scope_rejects_links_to_other_roots_when_supported() {
+    let f = Fixture::new().await;
+    let key = scoped_key(&f, json!([f.a])).await;
+    let target = f.b.join("three.md");
+    let link = f.a.join("alias.md");
+    #[cfg(unix)]
+    let linked = std::os::unix::fs::symlink(&target, &link);
+    #[cfg(windows)]
+    let linked = std::os::windows::fs::symlink_file(&target, &link);
+    if cfg!(windows)
+        && linked
+            .as_ref()
+            .is_err_and(|error| error.raw_os_error() == Some(1314))
+    {
+        eprintln!("Windows file symlink case skipped: process lacks symlink privilege");
+    } else {
+        linked.unwrap();
+        let _unused_model = prepare_answer(&f, false).await;
+        let response = ask(
+            &f.url,
+            key["key"].as_str().unwrap(),
+            json!({"question":"escape","scope":[link]}),
+        )
+        .await;
+        assert_eq!(response.status(), 403);
+    }
+    // Directory junctions need no privilege, so Windows always covers a directory link.
+    #[cfg(windows)]
+    {
+        let junction = f.a.join("alias-dir");
+        let created = std::process::Command::new("cmd")
+            .args(["/D", "/C", "mklink", "/J"])
+            .arg(&junction)
+            .arg(&f.b)
+            .output()
+            .unwrap();
+        assert!(created.status.success(), "{created:?}");
+        let _unused_model = prepare_answer(&f, false).await;
+        let response = ask(
+            &f.url,
+            key["key"].as_str().unwrap(),
+            json!({"question":"escape","scope":[junction]}),
+        )
+        .await;
+        assert_eq!(response.status(), 403);
+    }
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn native_ask_scope_can_select_a_conversion_by_original_file() {
+    let f = Fixture::new().await;
+    let original = f.a.join("sub/scan.rtf");
+    std::fs::write(&original, br"{\rtf1\ansi convertedgrantneedle}").unwrap();
+    f.service.store.scan(f.a.to_str().unwrap(), |_| {}).unwrap();
+    let key = scoped_key(&f, json!([f.a.join("sub")])).await;
+    let calls = vec![call_tool(0, "sag2_read", json!({"path":original}))];
+    let model = tokio::spawn(report_tools(prepare_answer(&f, false).await, calls));
+    let response = ask(
+        &f.url,
+        key["key"].as_str().unwrap(),
+        json!({"question":"read conversion","scope":[original]}),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let (_, replies) = model.await.unwrap();
+    assert!(replies[0].contains("convertedgrantneedle") && !replies[0].contains("nested steps"));
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn native_ask_validates_limits_and_configuration_before_concurrency() {
+    let f = Fixture::new().await;
+    let key = f.key("api").await;
+    let secret = key["key"].as_str().unwrap();
+    let slots = f.service.api.ask_slots.clone();
+    let blocked = slots
+        .clone()
+        .try_acquire_many_owned(slots.available_permits() as u32)
+        .unwrap();
+    let user = json!({"role":"user","content":"previous"});
+    let answer = json!({"role":"assistant","content":"reply"});
+    let excess_history: Vec<_> = (0..11)
+        .flat_map(|_| [user.clone(), answer.clone()])
+        .collect();
+    let valid_scope = vec![f.a.clone(); 101];
+    for input in [
+        json!({"question":"x".repeat(2001)}),
+        json!({"question":"  "}),
+        json!({"question":"check","history":[user]}),
+        json!({"question":"check","history":excess_history}),
+        json!({"question":"check","history":[{"role":"user","content":"x".repeat(2001)},answer]}),
+        json!({"question":"check","history":[user,{"role":"assistant","content":"x".repeat(12001)}]}),
+        json!({"question":"check","scope":valid_scope}),
+    ] {
+        assert_eq!(ask(&f.url, secret, input).await.status(), 400);
+    }
+    assert_eq!(
+        ask(&f.url, secret, json!({"question":"x".repeat(256 * 1024)}))
+            .await
+            .status(),
+        413
+    );
+    let missing = ask(&f.url, secret, json!({"question":"check"})).await;
+    assert_eq!(missing.status(), 409);
+    assert_eq!(
+        missing.json::<Value>().await.unwrap()["error"]["code"],
+        "answer_not_configured"
+    );
+
+    let _unused_model = prepare_answer(&f, false).await;
+    for enabled in [false, true] {
+        let mut settings = f.service.store.settings().unwrap();
+        let profile = settings
+            .model_profiles
+            .entry(settings.answer.model.clone())
+            .or_default();
+        profile.sag2_enabled = enabled;
+        profile.mcp_tools.insert(
+            crate::sag_mcp::ID.into(),
+            vec!["getTime".into(), "calculate".into()],
+        );
+        f.service.store.save_settings(&settings).unwrap();
+        let response = ask(&f.url, secret, json!({"question":"check"})).await;
+        assert_eq!(response.status(), 409);
+        assert_eq!(
+            response.json::<Value>().await.unwrap()["error"]["code"],
+            "knowledge_tools_not_configured"
+        );
+    }
+    let _enabled_model = prepare_answer(&f, false).await;
+    let mut settings = f.service.store.settings().unwrap();
+    settings.model_profiles.remove(&settings.answer.model);
+    f.service.store.save_settings(&settings).unwrap();
+    let busy = ask(&f.url, secret, json!({"question":"check"})).await;
+    assert_eq!(busy.status(), 429);
+    assert_eq!(
+        busy.json::<Value>().await.unwrap()["error"]["code"],
+        "ask_busy"
+    );
+    let search = f
+        .search(secret, json!({"query":"deploymarker","mode":"fast"}))
+        .await;
+    assert_eq!(search.status(), 200);
+    assert_eq!(
+        search.json::<Value>().await.unwrap()["results"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    drop(blocked);
     f.finish().await;
 }
 

@@ -21,7 +21,7 @@
 
 可选的 `scope` 最多接受 100 个绝对文件夹或已索引文件路径。省略或传空数组时，使用 API Key 的全部授权范围。传入路径时，实际范围是所选路径与 Key 授权的交集。若任一路径超出授权，整次请求返回 403。可以用现有的 `GET /v1/folders` 列出当前 Key 有权选择的文件夹。
 
-限目录的 Key 使用与 `/v1/search` 相同的精确索引文件集合。内置工具只能在有效范围内搜索、读正文、列文件和匹配文本。SAG 会重新验证文件身份及授权，授权撤销也会取消正在进行的请求。配置给桌面模型的外部 MCP 不会连接，需要批准的调用会拒绝。
+限目录的 Key 使用与 `/v1/search` 相同的精确索引文件集合。内置工具只能在有效范围内搜索、读正文、列文件和匹配文本。`list` 和 `grep` 与网页问答一样从所选目录逐层遍历，返回子目录，`recursive:false` 只列一层，`pattern` 按相对所选目录的路径匹配；遍历时只显示通向授权文件的目录和授权文件本身。不读数据的 `getTime`、`calculate` 与网页问答一致保留。SAG 会重新验证文件身份及授权，授权撤销也会取消正在进行的请求。配置给桌面模型的外部 MCP 不会连接，需要批准的调用会拒绝。
 
 成功时一次返回完整 JSON。
 
@@ -46,7 +46,24 @@
 
 `n` 对应回答里的引用编号，行号为原文行号。空标题小节时省略 `heading`。`usage` 只在原生问答记录了标记数时出现，字段为 `prompt_tokens`、`completion_tokens` 和可计算时的 `total_tokens`，不用于计费。原生问答输出没有服务商的最终停止原因，当前省略可选字段 `finish_reason`。
 
-错误返回 `{"request_id":"…","error":{"code":"…","message":"…"}}`。无效或缺少 Key 返回 401，授权范围失效返回 403，未配置回答模型返回 409，问答失败返回 502，整体超时返回 504。客户端断开会取消问答。
+整个响应不超过 512 KiB（与 `/v1/search` 的 `MAX_RESPONSE` 相同）。超出时按引用顺序截断 `excerpt`，排在后面的引用可能只剩编号、标题、路径和行号而没有 `excerpt`；`citations` 的条数和编号不变。回答本身就超过上限时返回 502 `ask_response_too_large`。
+
+错误返回 `{"request_id":"…","error":{"code":"…","message":"…"}}`。
+
+| 状态码 | `code` | 含义 |
+|---|---|---|
+| 400 | `invalid_request` | 请求格式、`question`、`history` 或 `scope` 条数不合要求 |
+| 401 | `unauthorized` | 无效或缺少 Key |
+| 403 | `path_not_allowed`、`scope_unavailable` | `scope` 超出授权，或授权范围失效 |
+| 409 | `answer_not_configured` | 未配置回答模型或其 Key |
+| 409 | `knowledge_tools_not_configured` | 回答模型关闭了 SAG 工具组，或没有启用 search、read、list、grep 中的任何一个；此时不会返回无依据的回答 |
+| 413 | `request_too_large` | 请求体超过 256 KiB |
+| 429 | `ask_busy` | 问答并发已满，稍后重试；不占用 `/v1/search` 的名额 |
+| 502 | `ask_failed`、`ask_response_too_large` | 原生问答失败，或回答超过响应上限 |
+| 503 | `api_stopped` | API 已停止 |
+| 504 | `ask_timeout` | 整体超时 |
+
+格式、长度和模型配置在占用并发名额、计算可读文件集合之前检查。客户端断开会取消问答。
 
 `GET /v1/ask` 是使用同一 API Key 鉴权的探测接口。返回 `{"sag_version":"…"}`。它检查路由、Key 及其范围，调用时不执行问答或访问模型。
 
@@ -55,12 +72,21 @@
 ## 配置
 
 - 使用 `sag service serve --data-dir <数据目录>` 运行。API 是否启用、监听地址与端口、Key 和目录范围仍由 SAG 的本地管理功能配置。回答模型、用于深度检索的 Jev、内置工具开关沿用该数据目录的 SAG 配置。
-- 进程环境变量 `SAG_ASK_TIMEOUT_SECS` 控制问答总时限，默认 120 秒，有效范围 1–3600 秒。时限包含接收请求体、等待并发名额和执行问答。
+- 进程环境变量 `SAG_ASK_TIMEOUT_SECS` 控制问答总时限，默认 120 秒，有效范围 1–3600 秒。时限包含接收请求体和执行问答。
+- 进程环境变量 `SAG_ASK_MAX_CONCURRENT` 控制同时进行的问答数，默认 3，有效范围 1–64。名额已满时立即返回 429，不排队；这个名额与 `/v1/search` 的共享请求名额分开。
 - Powerfully 使用 `QA_BACKEND=sag-native` 时，将后端问答地址配置为提供本接口的 SAG 服务根地址，使用相应的 API Key。地址可指向本机或另一台机器。Powerfully 后端接收的可选 `scope` 原样转发。设置 `QA_BACKEND=legacy` 恢复已有检索加 DeepSeek 路径。
 
 ## 合入新版 SAG
 
 1. 在新版标签上开分支，移植本提交。核对 `core/src/http_api/ask.rs` 的对外契约及 `http_api.rs` 中的 GET、POST 接线。沿用新版搜索 API 的 Key 鉴权、范围和取消信号。
 2. 核对 `core/src/service.rs` 的 `RunQuery` 接线。确认 API 仍走原生问答，使用临时历史、无外部 MCP、自动拒绝审批。确认普通网页与桌面 RPC 仍使用默认执行选项。无需改原生 agent 循环。
-3. 核对 `core/src/sag_mcp.rs` 中各个原生工具的授权入口和模型输入检查。新增能够读取知识库的工具前先接入相同权限检查。现有独立 CLI 和搜索工具构造点继续使用默认工具选项。
-4. 执行 `cargo test --manifest-path core/Cargo.toml --locked` 和 `cargo build --manifest-path cli/Cargo.toml --locked`。用本地假模型检查带引用的回答、无 Key、受限工具、历史、审批、超时和断连。用 Powerfully 的 `npm run test:api` 验证客户端映射、健康检查与旧版开关。
+3. 核对 `core/src/sag_mcp.rs` 中各个原生工具的授权入口和模型输入检查。API 权限只经三个辅助函数接入：`guard_file`（单个文件）、`walk_roots`（list、grep 的遍历起点）、`api_files`（search、read 的精确文件集合），另有 `visit` 遍历循环里一处 `walk_visible` 过滤。新增能够读取知识库的工具前先接入相同检查。现有独立 CLI 和搜索工具构造点继续使用默认工具选项。
+4. 执行 `cargo test --manifest-path core/Cargo.toml --locked` 和 `cargo build --manifest-path cli/Cargo.toml --locked`。PDF 转换相关测试需要 QPDF：设环境变量 `SAG_QPDF` 指向 `qpdf.exe`（或把 QPDF 放到 `src-tauri/bin/qpdf`），否则约 7 项 conversion / mineru 测试会因找不到 QPDF 失败。用本地假模型检查带引用的回答、无 Key、受限工具、历史、审批、超时和断连。Powerfully 的测试在另一个仓库：在 `D:\dev\powerfully-platform-coder` 运行 `npm run test:api`，验证客户端映射、健康检查与旧版开关。
+
+## 已知限制
+
+- 性能：每次问答先在后台线程算出可读文件集合；不受限 Key 带 `scope` 时会检查全部已索引文件。搜索结果的逐个权限复核在异步任务里同步执行，文件很多时会变慢。
+- 问答进行中执行“清空全部数据”不会等待 API 问答结束。权限检查对失效文件一律拒绝，不会泄露数据，但该请求会失败。
+- 问答期间引用的原文被删除或重新索引时，返回 403 `scope_unavailable`，而不是表示“原文已变化”的其他状态码。
+- 转换文档的引用 `path` 是转换结果的内部路径，可能位于用户的 AppData 目录并包含系统用户名，与 `/v1/search` 一致。
+- 文档站 `docs-site` 的中英文页面尚未同步本接口，计划在向上游提交时补上。

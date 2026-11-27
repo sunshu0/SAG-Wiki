@@ -1008,6 +1008,9 @@ async fn execute_query(
                 .get(&q.model)
                 .cloned()
                 .unwrap_or_default();
+            if api.is_some() {
+                anyhow::ensure!(crate::http_api::ask::knowledge_tools_available(&profile), crate::http_api::ask::NO_KNOWLEDGE_TOOLS);
+            }
             let servers = profile
                 .mcp_servers
                 .iter()
@@ -1036,14 +1039,11 @@ async fn execute_query(
             )
             .await?;
             if profile.sag2_enabled {
-                let mut enabled = profile
+                let enabled = profile
                     .mcp_tools
                     .get(sag_mcp::ID)
                     .cloned()
                     .unwrap_or_else(|| sag_mcp::NAMES.iter().map(|name| (*name).into()).collect());
-                if api.is_some() {
-                    enabled.retain(|tool| matches!(tool.as_str(), "search" | "read" | "list" | "grep"));
-                }
                 if !enabled.is_empty() {
                     let interactive = api.is_none();
                     let app = (*app).clone();
