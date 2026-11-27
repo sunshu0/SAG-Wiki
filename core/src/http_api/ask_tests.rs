@@ -626,6 +626,127 @@ async fn native_ask_restricted_walk_skips_unrelated_entries_and_ignore_rules() {
     f.finish().await;
 }
 
+fn listed(reply: &str) -> Vec<(PathBuf, String)> {
+    tool_json(reply)["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                PathBuf::from(item["path"].as_str().unwrap()),
+                item["type"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn native_ask_directory_replaced_by_file_during_request_is_not_listed_or_read() {
+    let f = Fixture::new().await;
+    let folder = f.a.join("notes.md");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("inner.md"), "# Inner\n\ninnerneedle text\n").unwrap();
+    f.service.store.scan(f.a.to_str().unwrap(), |_| {}).unwrap();
+    let key = scoped_key(&f, json!([f.a])).await;
+    let answer = prepare_answer(&f, false).await;
+    let replaced = folder.clone();
+    let model = tokio::spawn(async move {
+        let (stream, _) = next_request(&answer).await;
+        // The exact scope already exists; now the synthesized ancestor becomes a file.
+        std::fs::remove_dir_all(&replaced).unwrap();
+        std::fs::write(&replaced, "replacementsecret innerneedle\n").unwrap();
+        let calls = [
+            call_tool(0, "sag2_list", json!({})),
+            call_tool(1, "sag2_grep", json!({"query":"innerneedle"})),
+            call_tool(2, "sag2_grep", json!({"query":"replacementsecret"})),
+            call_tool(3, "sag2_list", json!({"recursive":false})),
+        ];
+        send_delta(stream, json!({ "tool_calls": calls })).await;
+        let (stream, second) = next_request(&answer).await;
+        send_delta(stream, json!({"content":"已检查。"})).await;
+        second["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .map(|message| message["content"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    });
+    let response = ask(
+        &f.url,
+        key["key"].as_str().unwrap(),
+        json!({"question":"list notes"}),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let replies = model.await.unwrap();
+    // grep echoes its query, so look for the replacement file's content, not the word.
+    for reply in &replies {
+        assert!(!reply.contains("replacementsecret innerneedle"), "{reply}");
+        assert!(!reply.contains("notes.md"), "{reply}");
+    }
+    for index in [0, 3] {
+        assert!(listed(&replies[index])
+            .iter()
+            .all(|(path, _)| !path.starts_with(&folder)));
+    }
+    assert!(listed(&replies[0]).contains(&(f.a.join("one.md"), "file".into())));
+    for index in [1, 2] {
+        assert_eq!(tool_json(&replies[index])["matches"], json!([]));
+    }
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn native_ask_follows_valid_ignore_rules_after_index_and_reindex() {
+    let f = Fixture::new().await;
+    std::fs::write(f.a.join(".gitignore"), "skipped.md\n").unwrap();
+    std::fs::write(f.a.join("skipped.md"), "# Skipped\n\nignoredneedle\n").unwrap();
+    std::fs::write(f.a.join("kept.md"), "# Kept\n\nkeptneedle\n").unwrap();
+    f.service.store.scan(f.a.to_str().unwrap(), |_| {}).unwrap();
+    let key = scoped_key(&f, json!([f.a])).await;
+    let secret = key["key"].as_str().unwrap().to_owned();
+    let tools = || {
+        vec![
+            call_tool(0, "sag2_list", json!({"recursive":false})),
+            call_tool(1, "sag2_grep", json!({"query":"needle"})),
+        ]
+    };
+    let model = tokio::spawn(report_tools(prepare_answer(&f, false).await, tools()));
+    assert_eq!(
+        ask(&f.url, &secret, json!({"question":"before"}))
+            .await
+            .status(),
+        200
+    );
+    let (_, before) = model.await.unwrap();
+    let names = |reply: &str| -> Vec<String> {
+        listed(reply)
+            .into_iter()
+            .map(|(path, _)| path.file_name().unwrap().to_string_lossy().into_owned())
+            .collect()
+    };
+    assert!(names(&before[0]).contains(&"kept.md".to_owned()));
+    assert!(!names(&before[0]).contains(&"skipped.md".to_owned()));
+    assert!(before[1].contains("keptneedle") && !before[1].contains("ignoredneedle"));
+
+    // A rule added later applies to requests made after the reindex.
+    std::fs::write(f.a.join(".gitignore"), "skipped.md\nkept.md\n").unwrap();
+    f.service.store.scan(f.a.to_str().unwrap(), |_| {}).unwrap();
+    let model = tokio::spawn(report_tools(prepare_answer(&f, false).await, tools()));
+    assert_eq!(
+        ask(&f.url, &secret, json!({"question":"after"}))
+            .await
+            .status(),
+        200
+    );
+    let (_, after) = model.await.unwrap();
+    assert!(!names(&after[0]).contains(&"kept.md".to_owned()));
+    assert!(names(&after[0]).contains(&"one.md".to_owned()));
+    assert!(!after[1].contains("keptneedle") && !after[1].contains("ignoredneedle"));
+    f.finish().await;
+}
+
 #[tokio::test]
 async fn native_ask_releases_its_slot_after_a_real_request() {
     let f = Fixture::new().await;
@@ -896,5 +1017,138 @@ async fn native_ask_disconnected_client_cancels_model() {
         0
     );
     assert!(f.service.store.conversations().unwrap().is_empty());
+    f.finish().await;
+}
+
+fn sag_tools(f: &Fixture, api_scope: Option<super::ask::ToolScope>) -> crate::sag_mcp::SagTools {
+    crate::sag_mcp::SagTools {
+        store: f.service.store.clone(),
+        http: f.service.model_http(),
+        data_dir: f.service.data_dir.clone(),
+        settings: f.service.store.settings().unwrap(),
+        scope: vec![],
+        references: vec![],
+        enabled: crate::sag_mcp::NAMES
+            .iter()
+            .map(|name| (*name).into())
+            .collect(),
+        api_scope,
+        cancel: CancellationToken::new(),
+        progress: Arc::new(|_, _| {}),
+    }
+}
+
+async fn run_tool(
+    tools: &crate::sag_mcp::SagTools,
+    name: &str,
+    args: Value,
+) -> (Value, usize, Duration) {
+    let started = std::time::Instant::now();
+    let output = tools.execute(name, args).await.unwrap();
+    let elapsed = started.elapsed();
+    let value = serde_json::to_value(output).unwrap();
+    // The native agent sends this structured value to the model.
+    let bytes = value.to_string().len();
+    (value, bytes, elapsed)
+}
+
+#[tokio::test]
+async fn native_and_api_tools_return_the_same_pages_for_a_large_library_quickly() {
+    let f = Fixture::new().await;
+    for folder in 0..21 {
+        let directory = f.a.join(format!("library-{folder:02}"));
+        std::fs::create_dir(&directory).unwrap();
+        for file in 0..100 {
+            std::fs::write(
+                directory.join(format!("note-{file:03}.md")),
+                format!("# Note {folder}-{file}\n\nlargelibraryneedle {folder} {file}\n"),
+            )
+            .unwrap();
+        }
+    }
+    f.service.store.scan(f.a.to_str().unwrap(), |_| {}).unwrap();
+    // A Key granting every root sees the same files as the unscoped native tools.
+    let key = scoped_key(&f, json!([f.a, f.b])).await;
+    let access = f
+        .service
+        .api
+        .config
+        .lock()
+        .unwrap()
+        .keys
+        .iter()
+        .find(|item| item.id == key["id"].as_str().unwrap())
+        .unwrap()
+        .scope
+        .clone();
+    let store = f.service.store.clone();
+    let started = std::time::Instant::now();
+    let scope =
+        tokio::task::spawn_blocking(move || super::ask::ToolScope::new(access, &store, &[]))
+            .await
+            .unwrap()
+            .unwrap_or_else(|error| panic!("{}", error.message));
+    let setup = started.elapsed();
+    let native = sag_tools(&f, None);
+    let api = sag_tools(&f, Some(scope));
+    let calls = [
+        ("list", json!({})),
+        ("list", json!({"recursive":false})),
+        ("list", json!({"pattern":"library-1*/note-05*.md"})),
+        ("list", json!({"offset":1990,"length":20})),
+        ("grep", json!({"query":"largelibraryneedle 20 99"})),
+        (
+            "grep",
+            json!({"query":"largelibraryneedle","pattern":"library-03/*.md"}),
+        ),
+    ];
+    let mut report = vec![format!("ToolScope::new {} ms", setup.as_millis())];
+    let mut slowest = Duration::ZERO;
+    for (name, args) in calls {
+        let (expected, native_bytes, native_time) = run_tool(&native, name, args.clone()).await;
+        let (actual, api_bytes, api_time) = run_tool(&api, name, args.clone()).await;
+        let field = if name == "list" { "items" } else { "matches" };
+        let count = |value: &Value| value["data"][field].as_array().unwrap().len();
+        report.push(format!(
+            "{name} {args}: native {} items {native_bytes} B {} ms | api {} items {api_bytes} B {} ms",
+            count(&expected),
+            native_time.as_millis(),
+            count(&actual),
+            api_time.as_millis()
+        ));
+        assert_eq!(
+            actual["data"][field], expected["data"][field],
+            "{name} {args}"
+        );
+        assert_eq!(
+            actual["data"]["has_more"], expected["data"]["has_more"],
+            "{name} {args}"
+        );
+        assert_eq!(api_bytes, native_bytes, "{name} {args}");
+        slowest = slowest.max(api_time);
+    }
+    eprintln!("{}", report.join("\n"));
+    std::fs::write(
+        std::env::temp_dir().join("sag-large-library-report.txt"),
+        report.join("\n"),
+    )
+    .unwrap();
+    // Bounds hold for unoptimized test builds on a loaded machine; release builds
+    // are several times faster (see docs/v1-ask.md for measured numbers).
+    let (setup_limit, call_limit) = if cfg!(debug_assertions) {
+        (5, 3)
+    } else {
+        (2, 1)
+    };
+    assert!(
+        setup < Duration::from_secs(setup_limit),
+        "{}",
+        report.join("\n")
+    );
+    assert!(
+        slowest < Duration::from_secs(call_limit),
+        "{}",
+        report.join("\n")
+    );
     f.finish().await;
 }

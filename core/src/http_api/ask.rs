@@ -85,15 +85,18 @@ pub(crate) struct ToolScope {
 }
 
 struct ExactScope {
+    /// Indexed document path -> its source.
     files: BTreeMap<PathBuf, Source>,
-    originals: BTreeMap<PathBuf, PathBuf>,
+    /// Displayed (source) path -> indexed document path, sorted for prefix walks.
+    display: BTreeMap<PathBuf, PathBuf>,
     roots: Vec<PathBuf>,
     selection: Vec<Selection>,
 }
 
 struct Source {
     indexed: PathBuf,
-    canonical: PathBuf,
+    /// Resolved only when a requested directory must also bound the real path.
+    canonical: Option<PathBuf>,
 }
 
 enum Selection {
@@ -114,7 +117,11 @@ impl Selection {
     fn matches(&self, file: &Path, source: &Source) -> bool {
         match self {
             Self::Directory { indexed, canonical } => {
-                source.indexed.starts_with(indexed) && source.canonical.starts_with(canonical)
+                source.indexed.starts_with(indexed)
+                    && source
+                        .canonical
+                        .as_ref()
+                        .is_none_or(|actual| actual.starts_with(canonical))
             }
             Self::File(path) => file == path || source.indexed == *path,
         }
@@ -130,7 +137,11 @@ fn denied() -> anyhow::Error {
 }
 
 impl ToolScope {
-    fn new(access: KeyScope, store: &Store, requested: &[String]) -> Result<Self, ApiError> {
+    pub(super) fn new(
+        access: KeyScope,
+        store: &Store,
+        requested: &[String],
+    ) -> Result<Self, ApiError> {
         let grants = access.validate(store)?;
         let unrestricted = grants.is_none();
         if unrestricted && requested.is_empty() {
@@ -139,19 +150,22 @@ impl ToolScope {
                 exact: None,
             });
         }
-        let paths = if unrestricted {
-            store
-                .files()
-                .map_err(|_| ask_failed())?
-                .into_iter()
-                .map(|file| file.path)
-                .collect()
+        // One metadata query supplies every document's source; restricted Keys reuse
+        // the exact set /v1/search verified, so no file is checked twice here.
+        let mut sources: std::collections::HashMap<String, Option<String>> = store
+            .files()
+            .map_err(|_| ask_failed())?
+            .into_iter()
+            .map(|file| (file.path, file.source_path))
+            .collect();
+        let (paths, verified) = if unrestricted {
+            (sources.keys().cloned().collect::<Vec<_>>(), false)
         } else {
-            access.search_scope(store, &[], &[])?.0
+            (access.search_scope(store, &[], &[])?.0, true)
         };
         let mut exact = ExactScope {
             files: BTreeMap::new(),
-            originals: BTreeMap::new(),
+            display: BTreeMap::new(),
             roots: grants
                 .unwrap_or_default()
                 .into_iter()
@@ -160,22 +174,15 @@ impl ToolScope {
             selection: vec![],
         };
         for path in paths {
-            let path = PathBuf::from(path);
-            if !path.is_file() || store.indexed_path(&path).ok().as_deref() != Some(&path) {
-                continue;
-            }
-            let source = store
-                .conversion_source(&path)
-                .map_err(|_| ask_failed())?
+            let source = sources
+                .remove(&path)
+                .flatten()
                 .unwrap_or_else(|| path.clone());
-            let Ok(canonical) = store.authorize(&source) else {
-                continue;
-            };
             exact.files.insert(
-                path,
+                PathBuf::from(path),
                 Source {
-                    indexed: source,
-                    canonical,
+                    indexed: PathBuf::from(source),
+                    canonical: None,
                 },
             );
         }
@@ -183,16 +190,34 @@ impl ToolScope {
             .iter()
             .map(|path| exact.select(&access, store, path))
             .collect::<Result<Vec<_>, _>>()?;
+        // Prune by the requested paths first; only the remaining files touch the disk.
         if !selection.is_empty() {
             exact
                 .files
                 .retain(|path, source| selection.iter().any(|item| item.matches(path, source)));
-            exact.selection = selection;
         }
-        exact.originals = exact
+        let bound_by_directory = selection
+            .iter()
+            .any(|item| matches!(item, Selection::Directory { .. }));
+        exact.files.retain(|path, source| {
+            if !verified
+                && !(path.is_file() && store.indexed_path(path).ok().as_deref() == Some(path))
+            {
+                return false;
+            }
+            if bound_by_directory {
+                let Ok(actual) = store.authorize(&source.indexed) else {
+                    return false;
+                };
+                source.canonical = Some(actual);
+                return selection.iter().any(|item| item.matches(path, source));
+            }
+            true
+        });
+        exact.selection = selection;
+        exact.display = exact
             .files
             .iter()
-            .filter(|(output, source)| **output != source.indexed)
             .map(|(output, source)| (source.indexed.clone(), output.clone()))
             .collect();
         access.validate(store)?;
@@ -234,9 +259,22 @@ impl ToolScope {
         let Some(exact) = &self.exact else {
             return Ok(());
         };
-        let expected = exact.files.get(path).ok_or_else(denied)?;
+        exact.files.get(path).ok_or_else(denied)?;
+        self.validate_call(exact, store)?;
+        self.check_member(exact, store, path)
+    }
+
+    /// Key grants and selected directories, checked once per tool call.
+    fn validate_call(&self, exact: &ExactScope, store: &Store) -> Result<()> {
         self.access.validate(store).map_err(|_| denied())?;
-        exact.validate_directories(store)?;
+        exact.validate_directories(store)
+    }
+
+    /// The indexed file is still the same member of the exact set: same index
+    /// identity, same source, and its real path is inside the grant (and inside
+    /// a requested directory when one bounds it).
+    fn check_member(&self, exact: &ExactScope, store: &Store, path: &Path) -> Result<()> {
+        let expected = exact.files.get(path).ok_or_else(denied)?;
         ensure!(
             path.is_file()
                 && store
@@ -246,16 +284,40 @@ impl ToolScope {
         );
         let source = store.conversion_source(path).map_err(|_| denied())?;
         let source = source.as_deref().unwrap_or(path);
-        ensure!(
-            source == expected.indexed
-                && store
-                    .authorize(source)
-                    .is_ok_and(|path| path == expected.canonical),
-            denied()
-        );
+        ensure!(source == expected.indexed, denied());
+        // A requested directory also bounds the real path; otherwise the Key's
+        // grant check below resolves the path once.
+        if let Some(known) = &expected.canonical {
+            ensure!(
+                store.authorize(source).is_ok_and(|actual| actual == *known),
+                denied()
+            );
+        }
         self.access
             .check_document(store, source)
             .map_err(|_| denied())
+    }
+
+    /// Check for one entry the walk is about to return or read. The walk already
+    /// ran `validate_call` for this tool call.
+    pub(crate) fn check_entry(&self, store: &Store, path: &Path, directory: bool) -> Result<()> {
+        let Some(exact) = &self.exact else {
+            return Ok(());
+        };
+        if !directory {
+            let read = exact.display.get(path).ok_or_else(denied)?;
+            return self.check_member(exact, store, read);
+        }
+        self.access
+            .check_document(store, path)
+            .map_err(|_| denied())?;
+        ensure!(
+            store
+                .indexed_path(path)
+                .is_ok_and(|indexed| indexed == path),
+            denied()
+        );
+        Ok(())
     }
 
     pub(crate) fn walk_roots(
@@ -303,32 +365,38 @@ impl ToolScope {
         roots: &[PathBuf],
         recursive: bool,
         filter: &WalkFilter<'_>,
+        cancelled: &dyn Fn() -> bool,
     ) -> Result<Option<Vec<WalkEntry>>> {
         let Some(exact) = &self.exact else {
             return Ok(None);
         };
-        self.access.validate(store).map_err(|_| denied())?;
-        exact.validate_directories(store)?;
+        self.validate_call(exact, store)?;
         let mut entries = vec![];
         for root in roots {
-            let single = exact
-                .files
-                .iter()
-                .find(|(output, source)| *output == root || source.indexed == *root);
-            if let Some((output, source)) = single {
-                let base = source.indexed.parent().unwrap_or(root).to_owned();
+            let single = match exact.display.get(root) {
+                Some(output) => Some((root.clone(), output.clone())),
+                None => exact
+                    .files
+                    .get(root)
+                    .map(|source| (source.indexed.clone(), root.clone())),
+            };
+            if let Some((display, output)) = single {
+                let base = display.parent().unwrap_or(root).to_owned();
                 entries.push(WalkEntry {
-                    path: source.indexed.clone(),
+                    path: display,
                     base,
-                    read: Some(output.clone()),
+                    read: Some(output),
                 });
                 continue;
             }
             let mut found: BTreeMap<PathBuf, Option<PathBuf>> = BTreeMap::new();
-            for (output, source) in &exact.files {
-                let display = &source.indexed;
+            // Paths order by component, so a root's descendants are one contiguous range.
+            for (count, (display, output)) in exact.display.range(root.clone()..).enumerate() {
+                if count % 1024 == 0 && cancelled() {
+                    anyhow::bail!("已停止");
+                }
                 let Ok(relative) = display.strip_prefix(root) else {
-                    continue;
+                    break;
                 };
                 if !filter.allows(root, relative) {
                     continue;
@@ -357,41 +425,14 @@ impl ToolScope {
         Ok(Some(entries))
     }
 
-    /// Re-checks one entry immediately before it is shown. Returns false for
-    /// files that disappeared; any other mismatch is a uniform denial.
-    pub(crate) fn check_walk_entry(&self, store: &Store, entry: &WalkEntry) -> Result<bool> {
-        match &entry.read {
-            Some(output) => {
-                if !output.is_file() {
-                    return Ok(false);
-                }
-                self.check_file(store, output)?;
-            }
-            None => {
-                let exact = self.exact.as_ref().ok_or_else(denied)?;
-                self.access.validate(store).map_err(|_| denied())?;
-                exact.validate_directories(store)?;
-                self.access
-                    .check_document(store, &entry.path)
-                    .map_err(|_| denied())?;
-                ensure!(
-                    store
-                        .indexed_path(&entry.path)
-                        .is_ok_and(|indexed| indexed == entry.path),
-                    denied()
-                );
-            }
-        }
-        Ok(true)
-    }
-
-    /// The indexed document for a displayed source path.
-    pub(crate) fn read_path(&self, path: &Path) -> PathBuf {
-        self.exact
-            .as_ref()
-            .and_then(|exact| exact.originals.get(path))
-            .cloned()
-            .unwrap_or_else(|| path.to_owned())
+    /// The indexed document bound to a displayed path: its converted output, the
+    /// file itself when it is in the exact set, or None for anything else
+    /// (for example a synthesized directory that was replaced by a file).
+    pub(crate) fn read_path(&self, path: &Path) -> Option<PathBuf> {
+        let Some(exact) = &self.exact else {
+            return Some(path.to_owned());
+        };
+        exact.display.get(path).cloned()
     }
 
     fn check_citation(&self, store: &Store, candidate: &Candidate) -> Result<()> {

@@ -261,24 +261,39 @@ impl SagTools {
             excluded_directories: excluded,
         };
         let scope = self.api_scope.as_ref().context("缺少 API 范围")?;
-        let Some(entries) = scope.walk_entries(&self.store, paths, recursive, &filter)? else {
+        let cancelled = || self.cancel.is_cancelled();
+        let Some(entries) = scope.walk_entries(&self.store, paths, recursive, &filter, &cancelled)? else {
             // Unrestricted Keys without a scope see the whole library natively.
             let mut native = self.clone();
             native.api_scope = None;
             return native.visit(paths.to_vec(), recursive, visit);
         };
+        // Authorization of an entry happens where it is returned or read (guard_entry),
+        // so pattern, offset and page length filter first.
         for entry in entries {
             if self.cancel.is_cancelled() { bail!("已停止") }
-            if !scope.check_walk_entry(&self.store, &entry)? { continue; }
-            let Ok(metadata) = fs::metadata(&entry.path) else { continue };
+            // The entry must still have the type it had in the exact set: a synthesized
+            // directory replaced by a file (or a link) is skipped, never listed or read.
+            let Ok(metadata) = fs::symlink_metadata(&entry.path) else { continue };
+            let expected = if entry.read.is_some() { metadata.is_file() } else { metadata.is_dir() };
+            if !expected || metadata.file_type().is_symlink() { continue; }
             if !visit(&entry.path, &entry.base, metadata)? {
                 return Ok(());
             }
         }
         Ok(())
     }
-    fn api_read_path(&self, path: &Path) -> PathBuf {
-        self.api_scope.as_ref().map_or_else(|| path.to_owned(), |scope| scope.read_path(path))
+    fn api_read_path(&self, path: &Path) -> Option<PathBuf> {
+        self.api_scope.as_ref().map_or_else(|| Some(path.to_owned()), |scope| scope.read_path(path))
+    }
+    fn guard_entry(&self, path: &Path, directory: bool) -> Result<()> {
+        self.with_api_scope(|scope| scope.check_entry(&self.store, path, directory))?;
+        Ok(())
+    }
+    // The native Windows walk reads directory sizes from the listing, which are 0;
+    // a direct metadata query reports allocation sizes instead.
+    fn listed_size(&self, metadata: &fs::Metadata) -> u64 {
+        if cfg!(windows) && self.api_scope.is_some() && metadata.is_dir() { 0 } else { metadata.len() }
     }
     fn pattern(pattern: Option<&str>) -> Result<Option<Pattern>> {
         pattern
@@ -311,7 +326,8 @@ impl SagTools {
             if !Self::matches(&pattern, path, base) { return Ok(true) }
             if skipped < args.offset { skipped += 1; return Ok(true) }
             if items.len() == args.length { more = true; return Ok(false) }
-            items.push(json!({"path":store::path_text(path)?,"type":if metadata.is_dir(){"directory"}else{"file"},"size":metadata.len(),"modified_ms":metadata.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_millis()}));
+            self.guard_entry(path, metadata.is_dir())?;
+            items.push(json!({"path":store::path_text(path)?,"type":if metadata.is_dir(){"directory"}else{"file"},"size":self.listed_size(&metadata),"modified_ms":metadata.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_millis()}));
             Ok(true)
         })?;
         Ok(Output::new(
@@ -413,8 +429,10 @@ impl SagTools {
         let mut remaining = TEXT_LIMIT;
         let mut truncated = false;
         self.visit(paths, true, |path,base,metadata| {
-            let read = self.api_read_path(path);
+            // API scopes read only paths bound in the exact set and re-checked by the walk.
+            let Some(read) = self.api_read_path(path) else { return Ok(true) };
             if !metadata.is_file() || !text::is_supported(&read) || !Self::matches(&pattern,path,base) { return Ok(true) }
+            self.guard_entry(path, false)?;
             let mut allowed = vec![];
             let Some(document) = self.store.matching_document(&read, |body| {
                 allowed = text::indexable_ranges(body, &read);
