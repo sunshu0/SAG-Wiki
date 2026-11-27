@@ -208,6 +208,9 @@ impl SagTools {
         mut visit: impl FnMut(&Path, &Path, fs::Metadata) -> Result<bool>,
     ) -> Result<()> {
         let excluded = self.store.excluded_directories()?;
+        if self.api_scope.is_some() {
+            return self.visit_api(&paths, recursive, &excluded, visit);
+        }
         let projects = self.store.roots()?;
         for root in paths {
             let source = self.store.conversion_source(&root)?;
@@ -237,17 +240,45 @@ impl SagTools {
                     continue;
                 }
                 if entry.file_type().is_symlink() { continue; }
-                let directory = entry.file_type().is_dir();
-                if self.with_api_scope(|scope| scope.walk_visible(&self.store, entry.path(), directory))? == Some(false) {
-                    if directory { walker.skip_current_dir(); }
-                    continue;
-                }
                 if !visit(entry.path(), &base, entry.metadata()?)? {
                     return Ok(());
                 }
             }
         }
         Ok(())
+    }
+    // API scopes never walk the filesystem; see ToolScope::walk_entries.
+    fn visit_api(
+        &self,
+        paths: &[PathBuf],
+        recursive: bool,
+        excluded: &[String],
+        mut visit: impl FnMut(&Path, &Path, fs::Metadata) -> Result<bool>,
+    ) -> Result<()> {
+        let filter = crate::http_api::ask::WalkFilter {
+            show_hidden: self.settings.show_hidden,
+            excluded_names: &self.settings.excluded,
+            excluded_directories: excluded,
+        };
+        let scope = self.api_scope.as_ref().context("缺少 API 范围")?;
+        let Some(entries) = scope.walk_entries(&self.store, paths, recursive, &filter)? else {
+            // Unrestricted Keys without a scope see the whole library natively.
+            let mut native = self.clone();
+            native.api_scope = None;
+            return native.visit(paths.to_vec(), recursive, visit);
+        };
+        for entry in entries {
+            if self.cancel.is_cancelled() { bail!("已停止") }
+            if !scope.check_walk_entry(&self.store, &entry)? { continue; }
+            let Ok(metadata) = fs::metadata(&entry.path) else { continue };
+            if !visit(&entry.path, &entry.base, metadata)? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+    fn api_read_path(&self, path: &Path) -> PathBuf {
+        self.api_scope.as_ref().map_or_else(|| path.to_owned(), |scope| scope.read_path(path))
     }
     fn pattern(pattern: Option<&str>) -> Result<Option<Pattern>> {
         pattern
@@ -382,10 +413,11 @@ impl SagTools {
         let mut remaining = TEXT_LIMIT;
         let mut truncated = false;
         self.visit(paths, true, |path,base,metadata| {
-            if !metadata.is_file() || !text::is_supported(path) || !Self::matches(&pattern,path,base) { return Ok(true) }
+            let read = self.api_read_path(path);
+            if !metadata.is_file() || !text::is_supported(&read) || !Self::matches(&pattern,path,base) { return Ok(true) }
             let mut allowed = vec![];
-            let Some(document) = self.store.matching_document(path, |body| {
-                allowed = text::indexable_ranges(body, path);
+            let Some(document) = self.store.matching_document(&read, |body| {
+                allowed = text::indexable_ranges(body, &read);
                 allowed.iter().any(|&(start, end)| regex.is_match(&body[start..end]))
             })? else { return Ok(true); };
             self.guard_file(Path::new(&document.path))?;
@@ -587,6 +619,7 @@ impl ServerHandler for SagTools {
             .await;
         Ok(match result {
             Ok(output) => CallToolResult::structured(serde_json::to_value(output).unwrap()),
+            Err(error) if self.api_scope.is_some() => CallToolResult::error(vec![ContentBlock::text(crate::http_api::ask::tool_error(&error))]),
             Err(error) => CallToolResult::error(vec![ContentBlock::text(format!("{error:#}"))]),
         }
         .into())

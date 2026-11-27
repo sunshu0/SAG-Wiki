@@ -23,6 +23,61 @@ pub(crate) struct ApiExecution {
     pub(crate) tool_scope: ToolScope,
 }
 
+pub(crate) struct WalkEntry {
+    pub(crate) path: PathBuf,
+    pub(crate) base: PathBuf,
+    /// The indexed file for file entries; None for directories.
+    pub(crate) read: Option<PathBuf>,
+}
+
+/// The display filters of the native walk, applied to names only.
+pub(crate) struct WalkFilter<'a> {
+    pub(crate) show_hidden: bool,
+    pub(crate) excluded_names: &'a [String],
+    pub(crate) excluded_directories: &'a [String],
+}
+
+impl WalkFilter<'_> {
+    fn allows(&self, root: &Path, relative: &Path) -> bool {
+        let path = root.join(relative);
+        if self
+            .excluded_directories
+            .iter()
+            .any(|directory| path.starts_with(directory))
+        {
+            return false;
+        }
+        let count = relative.components().count();
+        relative.components().enumerate().all(|(index, part)| {
+            let name = part.as_os_str();
+            let directory = index + 1 < count;
+            (self.show_hidden || !name.to_string_lossy().starts_with('.'))
+                && !(directory
+                    && self
+                        .excluded_names
+                        .iter()
+                        .any(|excluded| name == excluded.as_str()))
+        })
+    }
+}
+
+/// Tool errors shown to the model in API mode. Filesystem, ignore-rule and
+/// database diagnostics may carry unrelated paths or rule text, so they are
+/// replaced by one message without either.
+pub(crate) fn tool_error(error: &anyhow::Error) -> String {
+    let diagnostic = error.chain().any(|cause| {
+        cause.is::<std::io::Error>()
+            || cause.is::<walkdir::Error>()
+            || cause.is::<ignore::Error>()
+            || cause.is::<rusqlite::Error>()
+    });
+    if diagnostic {
+        "无法读取授权范围内的文件，请稍后重试".into()
+    } else {
+        format!("{error:#}")
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct ToolScope {
     access: KeyScope,
@@ -238,48 +293,105 @@ impl ToolScope {
         Ok(Some(roots))
     }
 
-    // Only directories leading to known files, and known files, reach the visitor.
-    pub(crate) fn walk_visible(&self, store: &Store, path: &Path, directory: bool) -> Result<bool> {
+    /// Exact-scope replacement for the filesystem walk used by list and grep.
+    /// Entries come only from the granted files and their parent directories, so
+    /// unrelated entries and project ignore files are never read. Display paths
+    /// are source paths (hierarchy and glob); `read` is the indexed document.
+    pub(crate) fn walk_entries(
+        &self,
+        store: &Store,
+        roots: &[PathBuf],
+        recursive: bool,
+        filter: &WalkFilter<'_>,
+    ) -> Result<Option<Vec<WalkEntry>>> {
         let Some(exact) = &self.exact else {
-            return Ok(true);
+            return Ok(None);
         };
-        if directory {
-            let contains =
-                |first: Option<&PathBuf>| first.is_some_and(|entry| entry.starts_with(path));
-            let below = contains(
-                exact
-                    .files
-                    .range(path.to_owned()..)
-                    .next()
-                    .map(|(file, _)| file),
-            ) || contains(
-                exact
-                    .originals
-                    .range(path.to_owned()..)
-                    .next()
-                    .map(|(file, _)| file),
-            );
-            if below {
+        self.access.validate(store).map_err(|_| denied())?;
+        exact.validate_directories(store)?;
+        let mut entries = vec![];
+        for root in roots {
+            let single = exact
+                .files
+                .iter()
+                .find(|(output, source)| *output == root || source.indexed == *root);
+            if let Some((output, source)) = single {
+                let base = source.indexed.parent().unwrap_or(root).to_owned();
+                entries.push(WalkEntry {
+                    path: source.indexed.clone(),
+                    base,
+                    read: Some(output.clone()),
+                });
+                continue;
+            }
+            let mut found: BTreeMap<PathBuf, Option<PathBuf>> = BTreeMap::new();
+            for (output, source) in &exact.files {
+                let display = &source.indexed;
+                let Ok(relative) = display.strip_prefix(root) else {
+                    continue;
+                };
+                if !filter.allows(root, relative) {
+                    continue;
+                }
+                let mut parts = relative.components();
+                let first = root.join(parts.next().ok_or_else(denied)?);
+                if !recursive {
+                    let file = parts.next().is_none();
+                    found.insert(first, file.then(|| output.clone()));
+                    continue;
+                }
+                for ancestor in display.ancestors().skip(1) {
+                    if ancestor == root.as_path() {
+                        break;
+                    }
+                    found.entry(ancestor.to_owned()).or_insert(None);
+                }
+                found.insert(display.clone(), Some(output.clone()));
+            }
+            entries.extend(found.into_iter().map(|(path, read)| WalkEntry {
+                path,
+                base: root.clone(),
+                read,
+            }));
+        }
+        Ok(Some(entries))
+    }
+
+    /// Re-checks one entry immediately before it is shown. Returns false for
+    /// files that disappeared; any other mismatch is a uniform denial.
+    pub(crate) fn check_walk_entry(&self, store: &Store, entry: &WalkEntry) -> Result<bool> {
+        match &entry.read {
+            Some(output) => {
+                if !output.is_file() {
+                    return Ok(false);
+                }
+                self.check_file(store, output)?;
+            }
+            None => {
+                let exact = self.exact.as_ref().ok_or_else(denied)?;
                 self.access.validate(store).map_err(|_| denied())?;
                 exact.validate_directories(store)?;
                 self.access
-                    .check_document(store, path)
+                    .check_document(store, &entry.path)
                     .map_err(|_| denied())?;
                 ensure!(
                     store
-                        .indexed_path(path)
-                        .is_ok_and(|indexed| indexed == path),
+                        .indexed_path(&entry.path)
+                        .is_ok_and(|indexed| indexed == entry.path),
                     denied()
                 );
             }
-            return Ok(below);
-        }
-        match exact.originals.get(path) {
-            Some(output) => self.check_file(store, output)?,
-            None if exact.files.contains_key(path) => self.check_file(store, path)?,
-            None => return Ok(false),
         }
         Ok(true)
+    }
+
+    /// The indexed document for a displayed source path.
+    pub(crate) fn read_path(&self, path: &Path) -> PathBuf {
+        self.exact
+            .as_ref()
+            .and_then(|exact| exact.originals.get(path))
+            .cloned()
+            .unwrap_or_else(|| path.to_owned())
     }
 
     fn check_citation(&self, store: &Store, candidate: &Candidate) -> Result<()> {
@@ -673,5 +785,32 @@ mod tests {
         let error = add_excerpts(&mut response, std::iter::empty(), 30).unwrap_err();
         assert_eq!(error.status, StatusCode::BAD_GATEWAY);
         assert_eq!(error.code, "ask_response_too_large");
+    }
+
+    #[test]
+    fn tool_errors_hide_filesystem_and_ignore_diagnostics() {
+        use anyhow::Context;
+        let io: Result<()> =
+            Err(std::io::Error::other("denied")).context(r"无法列出目录：C:\secret\outside");
+        let message = tool_error(&io.unwrap_err());
+        assert!(
+            !message.contains("secret") && !message.contains("denied"),
+            "{message}"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join(".gitignore"),
+            "ruletextsecret{a,b\nruletextsecret[z-a]\n",
+        )
+        .unwrap();
+        let mut matcher = crate::ignore_rules::matcher(dir.path());
+        let rule = crate::ignore_rules::is_ignored(&mut matcher, &dir.path().join("x.md"), false)
+            .unwrap_err();
+        let message = tool_error(&rule);
+        assert!(
+            !message.contains("ruletextsecret") && !message.contains("gitignore"),
+            "{message}"
+        );
+        assert_eq!(tool_error(&denied()), "该路径不在 API Key 允许的索引范围内");
     }
 }

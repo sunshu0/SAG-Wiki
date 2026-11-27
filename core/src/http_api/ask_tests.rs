@@ -292,7 +292,16 @@ async fn native_ask_scope_resolves_parent_and_case_without_widening() {
     let key = scoped_key(&f, json!([f.a.join("sub")])).await;
     let secret = key["key"].as_str().unwrap();
     let listener = prepare_answer(&f, false).await;
-    let outside = f.a.join("sub/../one.md");
+    // Clients send ordinary paths. Windows verbatim paths (\\?\) would keep `..`,
+    // `/` and case literally, so the fixture root is converted first.
+    let plain = PathBuf::from(
+        f.a.to_str()
+            .unwrap()
+            .strip_prefix(r"\\?\")
+            .unwrap_or(f.a.to_str().unwrap()),
+    );
+    let outside = plain.join("sub/../one.md");
+    assert!(std::fs::metadata(&outside).is_ok());
     assert_eq!(
         ask(
             &f.url,
@@ -303,20 +312,19 @@ async fn native_ask_scope_resolves_parent_and_case_without_widening() {
         .status(),
         403
     );
-    let cased = f.a.join("SUB/TWO.MD");
-    let normalized_inside = f.a.join("sub/../sub/two.md");
+    let cased = plain.join("SUB/TWO.MD");
+    let normalized_inside = plain.join("sub/../sub/two.md");
+    assert!(std::fs::metadata(&normalized_inside).is_ok());
     let model = tokio::spawn(async move {
         loop {
             let (stream, _) = next_request(&listener).await;
             send_delta(stream, json!({"content":"已检查。"})).await;
         }
     });
-    for path in [normalized_inside, cased] {
-        let accepted = f
-            .service
-            .store
-            .indexed_path(&path)
-            .is_ok_and(|file| file == f.a.join("sub/two.md"));
+    // A redundant `..` inside the grant must always resolve. Case variants depend
+    // on the filesystem, which is probed directly rather than through SAG.
+    let case_insensitive = std::fs::metadata(&cased).is_ok();
+    for (path, accepted) in [(normalized_inside, true), (cased, case_insensitive)] {
         let status = ask(
             &f.url,
             secret,
@@ -398,6 +406,265 @@ async fn native_ask_scope_can_select_a_conversion_by_original_file() {
     assert_eq!(response.status(), 200);
     let (_, replies) = model.await.unwrap();
     assert!(replies[0].contains("convertedgrantneedle") && !replies[0].contains("nested steps"));
+    f.finish().await;
+}
+
+fn xlsx(cell: &str) -> Vec<u8> {
+    use std::io::Write;
+    let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let options = zip::write::SimpleFileOptions::default();
+    let parts = [
+        ("[Content_Types].xml", r#"<?xml version="1.0" encoding="UTF-8"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/><Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/></Types>"#.to_owned()),
+        ("_rels/.rels", r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>"#.to_owned()),
+        ("xl/workbook.xml", r#"<?xml version="1.0" encoding="UTF-8"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets></workbook>"#.to_owned()),
+        ("xl/_rels/workbook.xml.rels", r#"<?xml version="1.0" encoding="UTF-8"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/><Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/></Relationships>"#.to_owned()),
+        ("xl/sharedStrings.xml", format!(r#"<?xml version="1.0" encoding="UTF-8"?><sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="1" uniqueCount="1"><si><t>{cell}</t></si></sst>"#)),
+        ("xl/worksheets/sheet1.xml", r#"<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c></row></sheetData></worksheet>"#.to_owned()),
+    ];
+    for (name, body) in parts {
+        zip.start_file(name, options).unwrap();
+        zip.write_all(body.as_bytes()).unwrap();
+    }
+    zip.finish().unwrap().into_inner()
+}
+
+fn output_for(f: &Fixture, source: &Path) -> PathBuf {
+    let file = f
+        .service
+        .store
+        .files()
+        .unwrap()
+        .into_iter()
+        .find(|file| file.source_path.as_deref().map(Path::new) == Some(source))
+        .unwrap_or_else(|| panic!("{} was not converted", source.display()));
+    PathBuf::from(file.path)
+}
+
+fn tool_json(reply: &str) -> Value {
+    serde_json::from_str(reply).unwrap_or_else(|_| panic!("tool failed: {reply}"))
+}
+
+#[tokio::test]
+async fn native_ask_grep_reads_converted_tables_by_source_or_output_path() {
+    let f = Fixture::new().await;
+    let csv = f.a.join("sub").join("table.csv");
+    let workbook = f.a.join("sub").join("book.xlsx");
+    let denied = f.b.join("other.csv");
+    std::fs::write(&csv, "name,value\ncsvtableneedle,1\n").unwrap();
+    std::fs::write(&workbook, xlsx("xlsxtableneedle")).unwrap();
+    std::fs::write(&denied, "name,value\ncsvtableneedle,denied\n").unwrap();
+    for root in [&f.a, &f.b] {
+        f.service
+            .store
+            .scan(root.to_str().unwrap(), |_| {})
+            .unwrap();
+    }
+    let (csv_output, workbook_output, denied_output) = (
+        output_for(&f, &csv),
+        output_for(&f, &workbook),
+        output_for(&f, &denied),
+    );
+    let key = scoped_key(&f, json!([f.a.join("sub")])).await;
+    let calls = vec![
+        call_tool(0, "sag2_grep", json!({"query":"csvtableneedle"})),
+        call_tool(
+            1,
+            "sag2_grep",
+            json!({"query":"xlsxtableneedle","pattern":"*.xlsx"}),
+        ),
+        call_tool(2, "sag2_grep", json!({"query":"csvtableneedle","path":csv})),
+        call_tool(
+            3,
+            "sag2_grep",
+            json!({"query":"csvtableneedle","path":csv_output}),
+        ),
+        call_tool(
+            4,
+            "sag2_grep",
+            json!({"query":"csvtableneedle","path":denied_output}),
+        ),
+        call_tool(5, "sag2_read", json!({"path":denied_output})),
+        call_tool(6, "sag2_list", json!({"pattern":"*.csv"})),
+        call_tool(
+            7,
+            "sag2_grep",
+            json!({"query":"xlsxtableneedle","pattern":"*.csv"}),
+        ),
+    ];
+    let model = tokio::spawn(report_tools(prepare_answer(&f, false).await, calls));
+    let response = ask(
+        &f.url,
+        key["key"].as_str().unwrap(),
+        json!({"question":"find tables"}),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let (_, replies) = model.await.unwrap();
+    let matched = |index: usize| -> Vec<PathBuf> {
+        tool_json(&replies[index])["matches"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| PathBuf::from(item["path"].as_str().unwrap()))
+            .collect()
+    };
+    assert_eq!(matched(0), vec![csv_output.clone()]);
+    assert_eq!(matched(1), vec![workbook_output]);
+    assert_eq!(matched(2), vec![csv_output.clone()]);
+    assert_eq!(matched(3), vec![csv_output]);
+    for index in [4, 5] {
+        assert!(
+            replies[index].contains("该路径不在 API Key 允许的索引范围内"),
+            "{}",
+            replies[index]
+        );
+    }
+    let listed: Vec<_> = tool_json(&replies[6])["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| PathBuf::from(item["path"].as_str().unwrap()))
+        .collect();
+    assert_eq!(listed, vec![csv]);
+    assert!(matched(7).is_empty());
+    assert!(replies.iter().all(|reply| !reply.contains("denied")));
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn native_ask_restricted_walk_skips_unrelated_entries_and_ignore_rules() {
+    let f = Fixture::new().await;
+    // Broken rules and unindexed entries appear only after indexing.
+    for directory in [f.a.clone(), f.a.join("sub")] {
+        std::fs::write(
+            directory.join(".gitignore"),
+            "secretruletext{a,b\nsecretruletext[z-a]\n",
+        )
+        .unwrap();
+    }
+    let mut matcher = crate::ignore_rules::matcher(&f.a);
+    assert!(
+        crate::ignore_rules::is_ignored(&mut matcher, &f.a.join("sub").join("two.md"), false)
+            .is_err(),
+        "the fixture rule must be one the native walk cannot parse"
+    );
+    std::fs::create_dir_all(f.a.join("sub").join("unindexeddir").join("deeper")).unwrap();
+    std::fs::create_dir_all(f.a.join("sub").join("emptydir")).unwrap();
+    std::fs::write(
+        f.a.join("sub")
+            .join("unindexeddir")
+            .join("deeper")
+            .join("hiddenneedle.bin"),
+        b"\0",
+    )
+    .unwrap();
+    std::fs::write(f.a.join("sub").join("unindexedfile.bin"), b"\0").unwrap();
+    let key = scoped_key(&f, json!([f.a])).await;
+    let (_decision_rx, decision) = f.model(false).await;
+    let calls = vec![
+        call_tool(0, "sag2_list", json!({})),
+        call_tool(
+            1,
+            "sag2_list",
+            json!({"path":f.a.join("sub"),"recursive":false}),
+        ),
+        call_tool(2, "sag2_grep", json!({"query":"steps"})),
+        call_tool(3, "sag2_search", json!({"query":"deploymarker"})),
+        call_tool(
+            4,
+            "sag2_list",
+            json!({"path":f.a.join("sub").join("emptydir")}),
+        ),
+    ];
+    let model = tokio::spawn(report_tools(prepare_answer(&f, false).await, calls));
+    let response = ask(
+        &f.url,
+        key["key"].as_str().unwrap(),
+        json!({"question":"walk files"}),
+    )
+    .await;
+    assert_eq!(response.status(), 200);
+    let (_, replies) = model.await.unwrap();
+    for reply in &replies {
+        for leaked in [
+            "secretruletext",
+            "gitignore",
+            "unindexed",
+            "hiddenneedle",
+            "emptydir",
+        ] {
+            assert!(!reply.contains(leaked), "{leaked} leaked: {reply}");
+        }
+    }
+    let paths = |index: usize| -> Vec<PathBuf> {
+        tool_json(&replies[index])["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| PathBuf::from(item["path"].as_str().unwrap()))
+            .collect()
+    };
+    assert_eq!(
+        paths(0),
+        vec![
+            f.a.join("one.md"),
+            f.a.join("sub"),
+            f.a.join("sub").join("two.md")
+        ]
+    );
+    assert_eq!(paths(1), vec![f.a.join("sub").join("two.md")]);
+    let grep = tool_json(&replies[2]);
+    assert_eq!(grep["matches"].as_array().unwrap().len(), 2);
+    let search = tool_json(&replies[3]);
+    assert!(
+        search.to_string().contains("release steps") && !search.to_string().contains("other steps"),
+        "{search}"
+    );
+    // A granted directory without indexed files lists nothing.
+    assert_eq!(tool_json(&replies[4])["items"], json!([]));
+    decision.abort();
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn native_ask_releases_its_slot_after_a_real_request() {
+    let f = Fixture::new().await;
+    let key = f.key("api").await;
+    let secret = key["key"].as_str().unwrap().to_owned();
+    let slots = f.service.api.ask_slots.clone();
+    let others = slots
+        .clone()
+        .try_acquire_many_owned(slots.available_permits() as u32 - 1)
+        .unwrap();
+    let listener = prepare_answer(&f, false).await;
+    let (arrived_tx, arrived) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let model = tokio::spawn(async move {
+        let (stream, _) = next_request(&listener).await;
+        arrived_tx.send(()).unwrap();
+        release_rx.await.unwrap();
+        send_delta(stream, json!({"content":"第一次"})).await;
+        let (stream, _) = next_request(&listener).await;
+        send_delta(stream, json!({"content":"第二次"})).await;
+    });
+    let url = f.url.clone();
+    let first_secret = secret.clone();
+    let first =
+        tokio::spawn(async move { ask(&url, &first_secret, json!({"question":"first"})).await });
+    arrived.await.unwrap();
+    assert_eq!(
+        ask(&f.url, &secret, json!({"question":"busy"}))
+            .await
+            .status(),
+        429
+    );
+    release.send(()).unwrap();
+    assert_eq!(first.await.unwrap().status(), 200);
+    let next = ask(&f.url, &secret, json!({"question":"again"})).await;
+    assert_eq!(next.status(), 200);
+    assert_eq!(next.json::<Value>().await.unwrap()["answer"], "第二次");
+    model.await.unwrap();
+    drop(others);
     f.finish().await;
 }
 
