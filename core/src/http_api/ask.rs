@@ -2,25 +2,48 @@
 use super::{access::KeyScope, ApiError, Incoming, Request, StatusCode, Store};
 use crate::{
     service::Service,
-    types::{Candidate, Message},
+    types::{Candidate, Message, Progress},
 };
 use anyhow::{anyhow, ensure, Result};
-use http_body_util::{BodyExt, Limited};
+use http_body_util::{BodyExt, Limited, StreamBody};
+use hyper::body::{Bytes, Frame};
 use sag_protocol::Query;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
+    convert::Infallible,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
-use tokio::time::Instant;
+use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 pub(crate) struct ApiExecution {
     pub(crate) history: Vec<Message>,
     pub(crate) tool_scope: ToolScope,
+    /// Streaming requests receive the native query progress here; None drops it.
+    pub(crate) events: Option<ProgressEvents>,
+}
+
+#[derive(Clone)]
+pub(crate) struct ProgressEvents {
+    sender: mpsc::Sender<Progress>,
+    overflow: CancellationToken,
+}
+
+impl ProgressEvents {
+    pub(crate) fn send(&self, mut progress: Progress) {
+        if let Some(tool) = &mut progress.tool {
+            tool.call.query.clear();
+            tool.call.result = None;
+            tool.call.error = None;
+        }
+        if self.sender.try_send(progress).is_err() {
+            self.overflow.cancel();
+        }
+    }
 }
 
 pub(crate) struct WalkEntry {
@@ -495,6 +518,9 @@ struct AskRequest {
     history: Vec<History>,
     #[serde(default)]
     scope: Vec<String>,
+    /// Optional: answer as server-sent events instead of one JSON body.
+    #[serde(default)]
+    stream: bool,
 }
 
 #[derive(Deserialize)]
@@ -611,32 +637,79 @@ fn knowledge_tools_not_configured() -> ApiError {
     )
 }
 
+/// `GET /v1/ask`: the authenticated probe. `POST` is served by [`handle_post`].
 pub(super) async fn handle(
     request: Request<Incoming>,
     service: Arc<Service>,
     access: KeyScope,
-    cancel: CancellationToken,
-    started: Instant,
-    id: &str,
 ) -> Result<Value, ApiError> {
-    if request.method() == hyper::Method::GET {
-        access.validate(&service.store)?;
-        return Ok(json!({"sag_version": sag_protocol::BUILD_VERSION}));
+    if request.method() != hyper::Method::GET {
+        return Err(ApiError::new(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "HTTP 方法不受支持",
+        ));
     }
-    handle_with_timeout(request, service, access, cancel, started, id, timeout()).await
+    access.validate(&service.store)?;
+    Ok(json!({"sag_version": sag_protocol::BUILD_VERSION}))
 }
 
-async fn handle_with_timeout(
+/// Cancellation sources a stream must keep watching after the response starts.
+#[derive(Clone)]
+pub(super) struct StreamTokens {
+    pub(super) key: CancellationToken,
+    pub(super) api_enabled: CancellationToken,
+    pub(super) stop: CancellationToken,
+    pub(super) disconnected: CancellationToken,
+}
+
+fn ask_timeout() -> ApiError {
+    ApiError::new(StatusCode::GATEWAY_TIMEOUT, "ask_timeout", "SAG 问答超时")
+}
+
+/// `POST /v1/ask`. Everything that can fail before the answer starts (format,
+/// limits, configuration, concurrency, scope) is decided first and returned as
+/// JSON; only then does a `stream: true` request switch to server-sent events.
+pub(super) async fn handle_post(
     request: Request<Incoming>,
     service: Arc<Service>,
     access: KeyScope,
     cancel: CancellationToken,
     started: Instant,
     id: &str,
-    timeout: Duration,
-) -> Result<Value, ApiError> {
+    tokens: StreamTokens,
+) -> Result<super::HttpResponse, ApiError> {
+    let deadline = started + timeout();
     let _cancel_on_drop = cancel.clone().drop_guard();
-    let operation = async {
+    let prepared = tokio::time::timeout_at(deadline, prepare(request, &service, access, id))
+        .await
+        .map_err(|_| ask_timeout())??;
+    if prepared.stream {
+        return Ok(stream_answer(service, prepared, started, deadline, tokens));
+    }
+    let worker = spawn_worker(service, prepared, cancel.clone(), started);
+    let value = tokio::time::timeout_at(deadline, worker)
+        .await
+        .map_err(|_| ask_timeout())?
+        .map_err(|_| ask_failed())??;
+    Ok(super::response(StatusCode::OK, value))
+}
+
+struct Prepared {
+    stream: bool,
+    query: Query,
+    execution: ApiExecution,
+    model: String,
+    permit: tokio::sync::OwnedSemaphorePermit,
+}
+
+async fn prepare(
+    request: Request<Incoming>,
+    service: &Arc<Service>,
+    access: KeyScope,
+    id: &str,
+) -> Result<Prepared, ApiError> {
+    {
         let content_type = request
             .headers()
             .get(hyper::header::CONTENT_TYPE)
@@ -703,54 +776,326 @@ async fn handle_with_timeout(
         })
         .await
         .map_err(|_| ask_failed())??;
-        let execution = ApiExecution {
-            history,
-            tool_scope,
-        };
-        let cancel = cancel.clone();
-        let model = model.to_owned();
-        // The worker retains the permit until cooperative cancellation has unwound RunQuery.
-        tokio::spawn(async move {
-            let _permit = permit;
-            let output = service.run_api_query(query, &execution, cancel.clone()).await.map_err(|error| {
-                if error == NO_KNOWLEDGE_TOOLS { knowledge_tools_not_configured() } else { ask_failed() }
+        Ok(Prepared {
+            stream: input.stream,
+            query,
+            execution: ApiExecution {
+                history,
+                tool_scope,
+                events: None,
+            },
+            model: model.to_owned(),
+            permit,
+        })
+    }
+}
+
+/// Runs the native query and builds the response body shared by JSON replies
+/// and the stream's `done` event.
+fn spawn_worker(
+    service: Arc<Service>,
+    prepared: Prepared,
+    cancel: CancellationToken,
+    started: Instant,
+) -> JoinHandle<Result<Value, ApiError>> {
+    let Prepared {
+        query,
+        execution,
+        model,
+        permit,
+        ..
+    } = prepared;
+    // The worker retains the permit until cooperative cancellation has unwound RunQuery.
+    tokio::spawn(async move {
+        let _permit = permit;
+        let output = service
+            .run_api_query(query, &execution, cancel.clone())
+            .await
+            .map_err(|error| {
+                if error == NO_KNOWLEDGE_TOOLS {
+                    knowledge_tools_not_configured()
+                } else {
+                    ask_failed()
+                }
             })?;
-            if cancel.is_cancelled() {
-                return Err(ApiError::stopped());
-            }
-            execution.tool_scope.access.validate(&service.store)?;
-            let message = output.conversation.and_then(|mut c| c.messages.pop()).ok_or_else(ask_failed)?;
-            let citations = message.evidence.iter().enumerate().map(|(index, item)| {
-                execution.tool_scope.check_citation(&service.store, item).map_err(|_| {
-                    ApiError::new(StatusCode::FORBIDDEN, "scope_unavailable", "原文的访问范围已变化")
-                })?;
+        if cancel.is_cancelled() {
+            return Err(ApiError::stopped());
+        }
+        execution.tool_scope.access.validate(&service.store)?;
+        let message = output
+            .conversation
+            .and_then(|mut c| c.messages.pop())
+            .ok_or_else(ask_failed)?;
+        let citations = message
+            .evidence
+            .iter()
+            .enumerate()
+            .map(|(index, item)| {
+                execution
+                    .tool_scope
+                    .check_citation(&service.store, item)
+                    .map_err(|_| {
+                        ApiError::new(
+                            StatusCode::FORBIDDEN,
+                            "scope_unavailable",
+                            "原文的访问范围已变化",
+                        )
+                    })?;
                 let mut citation = json!({"n": index + 1, "title": item.title, "path": item.path,
                     "start_line": item.start_line, "end_line": item.end_line});
                 if !item.heading.is_empty() {
                     citation["heading"] = json!(item.heading);
                 }
                 Ok(citation)
-            }).collect::<Result<Vec<_>, ApiError>>()?;
-            let mut response = json!({
-                "answer": message.answer, "citations": citations, "model": model,
-                "elapsed_ms": started.elapsed().as_millis() as u64, "sag_version": sag_protocol::BUILD_VERSION
-            });
-            if let Some(context) = message.context {
-                let mut usage = serde_json::Map::new();
-                if let Some(input) = context.input_tokens { usage.insert("prompt_tokens".into(), json!(input)); }
-                if let Some(output) = context.output_tokens { usage.insert("completion_tokens".into(), json!(output)); }
-                if let Some(total) = context.input_tokens.zip(context.output_tokens).and_then(|(a, b)| a.checked_add(b)) {
-                    usage.insert("total_tokens".into(), json!(total));
-                }
-                if !usage.is_empty() { response["usage"] = Value::Object(usage); }
+            })
+            .collect::<Result<Vec<_>, ApiError>>()?;
+        let mut response = json!({
+            "answer": message.answer, "citations": citations, "model": model,
+            "elapsed_ms": started.elapsed().as_millis() as u64, "sag_version": sag_protocol::BUILD_VERSION
+        });
+        if let Some(context) = message.context {
+            let mut usage = serde_json::Map::new();
+            if let Some(input) = context.input_tokens {
+                usage.insert("prompt_tokens".into(), json!(input));
             }
-            add_excerpts(&mut response, message.evidence.iter().map(|item| item.content.as_str()), sag_protocol::MAX_RESPONSE as usize)?;
-            Ok(response)
-        }).await.map_err(|_| ask_failed())?
+            if let Some(output) = context.output_tokens {
+                usage.insert("completion_tokens".into(), json!(output));
+            }
+            if let Some(total) = context
+                .input_tokens
+                .zip(context.output_tokens)
+                .and_then(|(a, b)| a.checked_add(b))
+            {
+                usage.insert("total_tokens".into(), json!(total));
+            }
+            if !usage.is_empty() {
+                response["usage"] = Value::Object(usage);
+            }
+        }
+        add_excerpts(
+            &mut response,
+            message.evidence.iter().map(|item| item.content.as_str()),
+            sag_protocol::MAX_RESPONSE as usize,
+        )?;
+        Ok(response)
+    })
+}
+
+struct EventConverter {
+    stage: Option<(String, usize)>,
+}
+
+impl EventConverter {
+    fn convert(&mut self, progress: Progress) -> Vec<String> {
+        let mut frames = vec![];
+        let stage = (progress.stage, progress.count);
+        if self.stage.as_ref() != Some(&stage) {
+            frames.push(event("stage", json!({"stage":stage.0,"count":stage.1})));
+            self.stage = Some(stage);
+        }
+        if let Some(delta) = progress.reasoning_delta {
+            frames.push(event("reasoning", json!({"delta":delta})));
+        }
+        // reasoning_block is a cumulative snapshot of reasoning_delta, so it is
+        // deliberately ignored to avoid duplicating the reasoning text.
+        if let Some(tool) = progress.tool {
+            // No result, error chain or path is forwarded. Omitting the optional
+            // parameter summary also protects paths embedded in free-text queries.
+            frames.push(event(
+                "tool",
+                json!({
+                    "id":tool.call.id,
+                    "name":tool.call.tool_name.unwrap_or_else(|| "SAG".into()),
+                    "finished":tool.finished,
+                }),
+            ));
+        }
+        if let Some(delta) = progress.delta {
+            let mut value = json!({"delta":delta});
+            if progress.replace {
+                value["replace"] = json!(true);
+            }
+            frames.push(event("answer", value));
+        }
+        frames
+    }
+}
+
+fn event(name: &str, value: Value) -> String {
+    format!(
+        "event: {name}\ndata: {}\n\n",
+        serde_json::to_string(&value).unwrap()
+    )
+}
+
+fn stream_error(error: ApiError) -> String {
+    // Authentication and availability can change after headers have been sent.
+    // Streaming runtime failures use 5xx, with a distinct 504 for the deadline.
+    let status = if error.status == StatusCode::GATEWAY_TIMEOUT {
+        504
+    } else if error.status.is_server_error() {
+        error.status.as_u16()
+    } else {
+        503
     };
-    tokio::time::timeout_at(started + timeout, operation)
-        .await
-        .map_err(|_| ApiError::new(StatusCode::GATEWAY_TIMEOUT, "ask_timeout", "SAG 问答超时"))?
+    event(
+        "error",
+        json!({"code":error.code,"message":error.message,"status":status}),
+    )
+}
+
+struct StreamState {
+    worker: JoinHandle<Result<Value, ApiError>>,
+    progress: mpsc::Receiver<Progress>,
+    overflow: CancellationToken,
+    converter: EventConverter,
+    pending: std::collections::VecDeque<String>,
+    tokens: StreamTokens,
+    deadline: Instant,
+    idle: Instant,
+    cancel: CancellationToken,
+    _cancel_on_drop: tokio_util::sync::DropGuard,
+    terminal: Option<String>,
+    finished: bool,
+    progress_open: bool,
+}
+
+impl StreamState {
+    fn abort_reason(&self) -> Option<ApiError> {
+        if self.tokens.key.is_cancelled() {
+            Some(ApiError::unauthorized())
+        } else if self.tokens.api_enabled.is_cancelled() || self.tokens.stop.is_cancelled() {
+            Some(ApiError::stopped())
+        } else if Instant::now() >= self.deadline {
+            Some(ask_timeout())
+        } else if self.overflow.is_cancelled() {
+            Some(backpressure_error())
+        } else {
+            None
+        }
+    }
+
+    async fn next(&mut self) -> Option<String> {
+        loop {
+            if self.finished || self.tokens.disconnected.is_cancelled() {
+                return None;
+            }
+            if let Some(error) = self.abort_reason() {
+                self.cancel.cancel();
+                self.finished = true;
+                return Some(stream_error(error));
+            }
+            if let Some(frame) = self.pending.pop_front() {
+                self.idle = Instant::now() + Duration::from_secs(15);
+                return Some(frame);
+            }
+            if let Some(frame) = self.terminal.take() {
+                self.cancel.cancel();
+                self.finished = true;
+                return Some(frame);
+            }
+            let outcome = tokio::select! {
+                biased;
+                _ = self.cancel.cancelled() => continue,
+                result = &mut self.worker => {
+                    // Every progress send precedes worker completion. Drain these
+                    // events before the shared JSON result to retain event order.
+                    while let Ok(progress) = self.progress.try_recv() {
+                        self.pending.extend(self.converter.convert(progress));
+                    }
+                    Some(result.unwrap_or_else(|_| Err(ask_failed())))
+                },
+                progress = self.progress.recv(), if self.progress_open => {
+                    match progress {
+                        Some(progress) => self.pending.extend(self.converter.convert(progress)),
+                        None => self.progress_open = false,
+                    }
+                    None
+                },
+                _ = tokio::time::sleep_until(self.idle) => {
+                    self.idle = Instant::now() + Duration::from_secs(15);
+                    return Some(": ping\n\n".into());
+                },
+            };
+            if let Some(result) = outcome {
+                self.terminal = Some(match result {
+                    Ok(value) => event("done", value),
+                    Err(error) => stream_error(error),
+                });
+            }
+        }
+    }
+}
+
+fn backpressure_error() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "ask_stream_backpressure",
+        "问答事件积压，请重新提问",
+    )
+}
+
+fn stream_answer(
+    service: Arc<Service>,
+    mut prepared: Prepared,
+    started: Instant,
+    deadline: Instant,
+    tokens: StreamTokens,
+) -> super::HttpResponse {
+    // The response body owns this token independently of handle_http's guard.
+    // Dropping the body cancels the native query even on a half-closed socket.
+    let cancel = CancellationToken::new();
+    let (sender, progress) = mpsc::channel(256);
+    let overflow = CancellationToken::new();
+    prepared.execution.events = Some(ProgressEvents {
+        sender,
+        overflow: overflow.clone(),
+    });
+    // A slow client can stop Hyper polling the body. The deadline and access
+    // revocation still cancel the worker independently of socket throughput.
+    let worker_cancel = cancel.clone();
+    let worker_tokens = tokens.clone();
+    let worker_overflow = overflow.clone();
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = worker_cancel.cancelled() => return,
+            _ = worker_tokens.disconnected.cancelled() => {},
+            _ = worker_tokens.key.cancelled() => {},
+            _ = worker_tokens.api_enabled.cancelled() => {},
+            _ = worker_tokens.stop.cancelled() => {},
+            _ = worker_overflow.cancelled() => {},
+            _ = tokio::time::sleep_until(deadline) => {},
+        }
+        worker_cancel.cancel();
+    });
+    let state = StreamState {
+        worker: spawn_worker(service, prepared, cancel.clone(), started),
+        progress,
+        overflow,
+        converter: EventConverter { stage: None },
+        pending: Default::default(),
+        tokens,
+        deadline,
+        idle: Instant::now() + Duration::from_secs(15),
+        _cancel_on_drop: cancel.clone().drop_guard(),
+        cancel,
+        terminal: None,
+        finished: false,
+        progress_open: true,
+    };
+    let frames = futures_util::stream::unfold(state, |mut state| async move {
+        let frame = state.next().await?;
+        Some((Ok::<_, Infallible>(Frame::data(Bytes::from(frame))), state))
+    });
+    hyper::Response::builder()
+        .header(
+            hyper::header::CONTENT_TYPE,
+            "text/event-stream; charset=utf-8",
+        )
+        .header(hyper::header::CACHE_CONTROL, "no-cache")
+        .header("X-Content-Type-Options", "nosniff")
+        .body(StreamBody::new(frames).boxed())
+        .unwrap()
 }
 
 fn ask_failed() -> ApiError {

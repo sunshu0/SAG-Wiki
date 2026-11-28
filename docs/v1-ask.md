@@ -69,6 +69,31 @@
 
 现有的 `GET /v1/status` 同时返回 `sag_version` 和原有的 `version`，两者与问答接口报告的版本一致。
 
+## 流式问答
+
+在同一请求体中加 `"stream": true`，即可接收原生问答进度。省略该字段或设为 `false` 时返回上面的完整 JSON。两种模式使用同一个原生执行入口和结果构造函数，最终回答、引用、模型和用量的规则相同。
+
+鉴权、请求格式、长度、模型配置、并发和范围检查在发送流式响应之前完成。此阶段的错误仍返回原有 JSON 错误体及 HTTP 状态。流开始后，HTTP 状态为 200，响应头为 `Content-Type: text/event-stream; charset=utf-8` 和 `Cache-Control: no-cache`。每个事件使用以下格式，`data` 是单行 JSON。
+
+```text
+event: answer
+data: {"delta":"正文片段"}
+
+```
+
+| 事件 | data |
+|---|---|
+| `stage` | `{"stage":"思考中","count":0}`，原生阶段或计数变化 |
+| `reasoning` | `{"delta":"思考片段"}`，依次拼接 |
+| `tool` | `{"id":"调用编号","name":"read","finished":false}`，同编号的 `finished:true` 表示结束 |
+| `answer` | `{"delta":"正文片段"}`，依次拼接；有 `"replace":true` 时先清空已有正文，再使用此片段 |
+| `done` | 与非流式成功体相同的完整 JSON，包含同样的引用摘录大小限制，随后关闭流 |
+| `error` | `{"code":"ask_timeout","message":"SAG 问答超时","status":504}`，随后关闭流 |
+
+原生 `reasoning_block` 是累计快照，本接口忽略它，只转发 `reasoning_delta`，避免重复思考文本。工具事件省略可选的 `summary`，只公开编号、名称与开始/结束状态。工具参数、路径、返回正文和内部错误链均不会进入工具事件。
+
+连续 15 秒没有事件时，服务发送注释行 `: ping`，后接两个换行。整体时限从接收请求开始计算，流中超时通过 `error` 返回 `status:504`。其他流中失败使用 5xx，例如模型失败为 502、Key 被撤销或 API 停止为 503。客户端断开会取消模型和工具执行，执行退出后释放问答名额。事件队列最多缓冲 256 条原生进度；读取过慢导致积压时，流返回 `ask_stream_backpressure`、状态 503，并取消执行。
+
 ## 配置
 
 - 使用 `sag service serve --data-dir <数据目录>` 运行。API 是否启用、监听地址与端口、Key 和目录范围仍由 SAG 的本地管理功能配置。回答模型、用于深度检索的 Jev、内置工具开关沿用该数据目录的 SAG 配置。
@@ -79,7 +104,7 @@
 ## 合入新版 SAG
 
 1. 在新版标签上开分支，移植本提交。核对 `core/src/http_api/ask.rs` 的对外契约及 `http_api.rs` 中的 GET、POST 接线。沿用新版搜索 API 的 Key 鉴权、范围和取消信号。
-2. 核对 `core/src/service.rs` 的 `RunQuery` 接线。确认 API 仍走原生问答，使用临时历史、无外部 MCP、自动拒绝审批。确认普通网页与桌面 RPC 仍使用默认执行选项。无需改原生 agent 循环。
+2. 核对 `core/src/service.rs` 的 `RunQuery` 接线。确认 API 仍走原生问答，使用临时历史、无外部 MCP、自动拒绝审批。流式请求通过 API 执行选项中的事件通道接收 `Progress`，普通网页与桌面 RPC 仍使用默认执行选项。无需改原生 agent 循环。
 3. 核对 `core/src/sag_mcp.rs` 中各个原生工具的授权入口和模型输入检查。API 权限经以下入口接入：`guard_file`（单个文件）、`walk_roots`（list、grep 的起点）、`api_files`（search、read 的精确文件集合）、`visit` 开头转到 `visit_api`（限定范围时不遍历磁盘）、grep 里的 `api_read_path`（原文件对应的转换结果），以及 `call_tool` 里 API 模式的错误消息替换。原生遍历循环本身与 v0.4.6 相同。新增能够读取知识库的工具前先接入相同检查。现有独立 CLI 和搜索工具构造点继续使用默认工具选项。
 4. 执行 `cargo test --manifest-path core/Cargo.toml --locked` 和 `cargo build --manifest-path cli/Cargo.toml --locked`。PDF 转换相关测试需要 QPDF：设环境变量 `SAG_QPDF` 指向 `qpdf.exe`（或把 QPDF 放到 `src-tauri/bin/qpdf`），否则约 7 项 conversion / mineru 测试会因找不到 QPDF 失败。用本地假模型检查带引用的回答、无 Key、受限工具、历史、审批、超时和断连。Powerfully 的测试在另一个仓库：在 `D:\dev\powerfully-platform-coder` 运行 `npm run test:api`，验证客户端映射、健康检查与旧版开关。
 

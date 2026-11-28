@@ -643,7 +643,13 @@ async fn handle_http(
     let cancel = CancellationToken::new();
     let _guard = cancel.clone().drop_guard();
     let operation = async {
-        if is_mcp {
+        if request.uri().path() == "/v1/ask" && request.method() == hyper::Method::POST {
+            ask::handle_post(request, service, access, cancel.clone(), started, &id,
+                ask::StreamTokens {
+                    key: key.clone(), api_enabled: api_enabled.clone(),
+                    stop: stop.clone(), disconnected: disconnected.clone(),
+                }).await
+        } else if is_mcp {
             request.headers_mut().remove(hyper::header::AUTHORIZATION);
             mcp::handle(request, service, access, cancel.clone(), started, &id, local).await
         } else {
@@ -712,7 +718,7 @@ async fn dispatch(
         ));
     }
     match path {
-        "/v1/ask" => ask::handle(request, service, access, cancel, started, id).await,
+        "/v1/ask" => ask::handle(request, service, access).await,
         "/v1/status" => {
             let c = service.api.config.lock().unwrap().clone();
             let store = service.store.clone();

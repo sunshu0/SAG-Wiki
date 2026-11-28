@@ -25,6 +25,17 @@ pub struct EventSink {
     pub cancel: CancellationToken,
     pub bus: broadcast::Sender<(Option<String>, EventEnvelope)>,
 }
+/// API requests forward progress only to their own stream, never to desktop or web clients.
+fn query_progress(api: Option<&ApiExecution>, app: &EventSink, progress: Progress) {
+    match api {
+        Some(options) => {
+            if let Some(events) = &options.events {
+                events.send(progress);
+            }
+        }
+        None => emit(app, "query-progress", progress),
+    }
+}
 fn emit(app: &EventSink, event: &str, payload: impl serde::Serialize + Clone) {
     let value = serde_json::to_value(payload).unwrap();
     let event = match event {
@@ -905,18 +916,18 @@ async fn execute_query(
     let result = async {
         let notify =
             |stage: &str, delta: Option<agent::AnswerDelta<'_>>, count, tool: Option<(&ToolCallRecord, bool)>| {
-                if api.is_some() { return; }
+                if api.is_some_and(|options| options.events.is_none()) { return; }
                 let (delta, reasoning_delta, reasoning_block, replace) = match delta {
                     Some(agent::AnswerDelta::Append(text)) => (Some(text.into()), None, None, false),
                     Some(agent::AnswerDelta::Replace(text)) => (Some(text.into()), None, None, true),
                     Some(agent::AnswerDelta::Reasoning(text, block)) => {
-                        (None, Some(text.into()), Some(block.clone()), false)
+                        (None, Some(text.into()), api.is_none().then(|| block.clone()), false)
                     }
                     None => (None, None, None, false),
                 };
-                emit(
+                query_progress(
+                    api,
                     app,
-                    "query-progress",
                     Progress {
                         replace,
                         id: q.id.clone(),
@@ -1046,6 +1057,7 @@ async fn execute_query(
                     .unwrap_or_else(|| sag_mcp::NAMES.iter().map(|name| (*name).into()).collect());
                 if !enabled.is_empty() {
                     let interactive = api.is_none();
+                    let events = api.and_then(|options| options.events.clone());
                     let app = (*app).clone();
                     let query_id = q.id.clone();
                     mcp.attach_sag(sag_mcp::SagTools {
@@ -1059,7 +1071,16 @@ async fn execute_query(
                         api_scope: api.map(|options| options.tool_scope.clone()),
                         cancel: cancel.clone(),
                         progress: Arc::new(move |stage, count| {
-                            if !interactive { return; }
+                            if !interactive {
+                                if let Some(events) = &events {
+                                    events.send(Progress {
+                                        id: query_id.clone(), stage: stage.into(), count,
+                                        delta: None, reasoning_delta: None, reasoning_block: None,
+                                        replace: false, tool: None,
+                                    });
+                                }
+                                return;
+                            }
                             emit(
                                 &app,
                                 "query-progress",
