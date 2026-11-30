@@ -410,6 +410,237 @@ async fn streaming_model_failure_and_revoked_key_end_with_error() {
     }
 }
 
+#[tokio::test]
+async fn streaming_completed_answer_survives_deadline_before_body_is_read() {
+    let f = Fixture::new().await;
+    let listener = prepare_answer(&f, false).await;
+    let slots = f.service.api.ask_slots.clone();
+    let permits = slots.available_permits() as u32;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let body = crate::http_api::ask::stream_fixture(f.service.clone(), deadline).into_body();
+    let (model, _) = tokio::time::timeout(Duration::from_secs(5), next_request(&listener))
+        .await
+        .unwrap();
+    send_delta(model, json!({"content":"完整答案"})).await;
+
+    // All permits are available only after the worker exits; the body is still
+    // unpolled, leaving progress and the terminal result ready to be read.
+    drop(
+        tokio::time::timeout(Duration::from_secs(5), slots.acquire_many_owned(permits))
+            .await
+            .unwrap()
+            .unwrap(),
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(121)).await;
+    tokio::time::resume();
+    assert!(tokio::time::Instant::now() > deadline);
+    let frames = read_body(body).await;
+    let answer = frames.find("event: answer\n").unwrap();
+    let done = frames.find("event: done\n").unwrap();
+    assert!(answer < done);
+    assert!(frames[done..].contains(r#""answer":"完整答案""#));
+    assert!(!frames.contains("event: error\n"));
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn streaming_unread_body_reports_backpressure_and_cancels_model() {
+    let f = Fixture::new().await;
+    let listener = prepare_answer(&f, false).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let body = crate::http_api::ask::stream_fixture(f.service.clone(), deadline).into_body();
+    let mut model = open_model_stream(&listener).await;
+    let delta = model_delta(json!({"reasoning_content":"a"}));
+    model.write_all(delta.repeat(257).as_bytes()).await.unwrap();
+
+    // Deliberately leave the response body unpolled. Closing the model socket
+    // before the first body poll proves the worker cancels on its own.
+    assert_model_closed(&mut model).await;
+    let frames = read_body(body).await;
+    assert_stream_error(&frames, "ask_stream_backpressure", 503);
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn streaming_answer_limit_counts_cumulative_utf8_and_cancels_model() {
+    use http_body_util::BodyExt;
+
+    let f = Fixture::new().await;
+    let listener = prepare_answer(&f, false).await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let mut body = crate::http_api::ask::stream_fixture(f.service.clone(), deadline).into_body();
+    let mut model = open_model_stream(&listener).await;
+    let limit = sag_protocol::MAX_RESPONSE as usize;
+    let deltas = ["界".repeat(limit / 3), "x".repeat(limit % 3)];
+
+    for delta in &deltas {
+        model
+            .write_all(model_delta(json!({"content":delta})).as_bytes())
+            .await
+            .unwrap();
+        let value: Value = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let data = body.frame().await.unwrap().unwrap().into_data().unwrap();
+                let frame = std::str::from_utf8(&data).unwrap();
+                if let Some(answer) = frame.strip_prefix("event: answer\ndata: ") {
+                    break serde_json::from_str(answer.trim_end()).unwrap();
+                }
+                assert!(!frame.starts_with("event: error\n"), "{frame}");
+            }
+        })
+        .await
+        .unwrap();
+        assert!(value["delta"].as_str() == Some(delta));
+    }
+
+    model
+        .write_all(model_delta(json!({"content":"!"})).as_bytes())
+        .await
+        .unwrap();
+    assert_model_closed(&mut model).await;
+    let frames = read_body(body).await;
+    assert_stream_error(&frames, "ask_response_too_large", 502);
+    assert!(!frames.contains("event: answer\n"));
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn streaming_in_flight_requests_hold_concurrency_slots() {
+    let f = Fixture::new().await;
+    let key = f.key("stream").await;
+    let secret = key["key"].as_str().unwrap();
+    let listener = prepare_answer(&f, false).await;
+    let slots = f.service.api.ask_slots.clone();
+    let available = slots.available_permits().min(3);
+    let reserved = slots
+        .clone()
+        .try_acquire_many_owned((slots.available_permits() - available) as u32)
+        .unwrap();
+
+    let mut active = vec![];
+    for _ in 0..available {
+        let response = tokio::time::timeout(
+            Duration::from_secs(5),
+            ask(&f.url, secret, json!({"question":"hold","stream":true})),
+        )
+        .await
+        .unwrap();
+        let (model, _) = tokio::time::timeout(Duration::from_secs(5), next_request(&listener))
+            .await
+            .unwrap();
+        active.push((Events::new(response), model));
+    }
+    let response = tokio::time::timeout(
+        Duration::from_secs(5),
+        ask(&f.url, secret, json!({"question":"extra","stream":true})),
+    )
+    .await
+    .unwrap();
+    assert_eq!(response.status(), 429);
+    assert!(response.headers()["content-type"]
+        .to_str()
+        .unwrap()
+        .starts_with("application/json"));
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["error"]["code"],
+        "ask_busy"
+    );
+
+    for (events, mut model) in active {
+        drop(events);
+        assert_model_closed(&mut model).await;
+    }
+    drop(reserved);
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn streaming_api_disabled_or_service_stopped_ends_with_503() {
+    for stop_service in [false, true] {
+        let f = Fixture::new().await;
+        let key = f.key("stream").await;
+        let listener = prepare_answer(&f, false).await;
+        let events = Events::new(
+            ask(
+                &f.url,
+                key["key"].as_str().unwrap(),
+                json!({"question":"hold","stream":true}),
+            )
+            .await,
+        );
+        let (mut model, _) = tokio::time::timeout(Duration::from_secs(5), next_request(&listener))
+            .await
+            .unwrap();
+        let service = f.service.clone();
+        let shutdown = tokio::spawn(async move {
+            if stop_service {
+                service.finish().await.unwrap();
+            } else {
+                service.api.manage(ApiAction::Stop, &service).await.unwrap();
+            }
+        });
+        let frames = tokio::time::timeout(Duration::from_secs(5), events.all())
+            .await
+            .unwrap();
+        let (event, error) = frames.last().unwrap();
+        assert_eq!(event, "error");
+        assert_eq!(error["status"], 503);
+        assert_eq!(error["code"], "api_stopped");
+        assert!(!frames.iter().any(|(event, _)| event == "done"));
+        assert_model_closed(&mut model).await;
+        shutdown.await.unwrap();
+        if !stop_service {
+            f.finish().await;
+        }
+    }
+}
+
+fn model_delta(delta: Value) -> String {
+    format!("data: {}\n\n", json!({"choices":[{"delta":delta}]}))
+}
+
+async fn open_model_stream(listener: &TcpListener) -> tokio::net::TcpStream {
+    let (mut model, _) = tokio::time::timeout(Duration::from_secs(5), next_request(listener))
+        .await
+        .unwrap();
+    model
+        .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n")
+        .await
+        .unwrap();
+    model
+}
+
+async fn assert_model_closed(model: &mut tokio::net::TcpStream) {
+    let mut byte = [0];
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), model.read(&mut byte))
+            .await
+            .unwrap()
+            .unwrap(),
+        0
+    );
+}
+
+async fn read_body(
+    body: http_body_util::combinators::BoxBody<hyper::body::Bytes, std::convert::Infallible>,
+) -> String {
+    use http_body_util::BodyExt;
+    let bytes = tokio::time::timeout(Duration::from_secs(5), body.collect())
+        .await
+        .unwrap()
+        .unwrap()
+        .to_bytes();
+    String::from_utf8(bytes.to_vec()).unwrap()
+}
+
+fn assert_stream_error(text: &str, code: &str, status: u16) {
+    let frame = text.strip_prefix("event: error\ndata: ").unwrap();
+    let payload: Value = serde_json::from_str(frame.trim_end()).unwrap();
+    assert_eq!(payload["code"], code);
+    assert_eq!(payload["status"], status);
+}
+
 async fn assert_json_error(response: reqwest::Response, status: u16) {
     assert_eq!(response.status(), status);
     assert!(response.headers()["content-type"]

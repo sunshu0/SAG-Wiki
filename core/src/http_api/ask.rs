@@ -14,7 +14,7 @@ use std::{
     collections::BTreeMap,
     convert::Infallible,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
@@ -31,10 +31,25 @@ pub(crate) struct ApiExecution {
 pub(crate) struct ProgressEvents {
     sender: mpsc::Sender<Progress>,
     overflow: CancellationToken,
+    answer_too_large: CancellationToken,
+    answer_bytes_left: Arc<Mutex<usize>>,
 }
 
 impl ProgressEvents {
     pub(crate) fn send(&self, mut progress: Progress) {
+        if self.overflow.is_cancelled() || self.answer_too_large.is_cancelled() {
+            return;
+        }
+        if let Some(delta) = &progress.delta {
+            // Replacements consume the same budget as appends: both are sent
+            // over the wire, even if the client discards an earlier draft.
+            let mut remaining = self.answer_bytes_left.lock().unwrap();
+            if delta.len() > *remaining {
+                self.answer_too_large.cancel();
+                return;
+            }
+            *remaining -= delta.len();
+        }
         if let Some(tool) = &mut progress.tool {
             tool.call.query.clear();
             tool.call.result = None;
@@ -948,10 +963,10 @@ struct StreamState {
     worker: JoinHandle<Result<Value, ApiError>>,
     progress: mpsc::Receiver<Progress>,
     overflow: CancellationToken,
+    answer_too_large: CancellationToken,
     converter: EventConverter,
     pending: std::collections::VecDeque<String>,
     tokens: StreamTokens,
-    deadline: Instant,
     idle: Instant,
     cancel: CancellationToken,
     _cancel_on_drop: tokio_util::sync::DropGuard,
@@ -966,10 +981,10 @@ impl StreamState {
             Some(ApiError::unauthorized())
         } else if self.tokens.api_enabled.is_cancelled() || self.tokens.stop.is_cancelled() {
             Some(ApiError::stopped())
-        } else if Instant::now() >= self.deadline {
-            Some(ask_timeout())
         } else if self.overflow.is_cancelled() {
             Some(backpressure_error())
+        } else if self.answer_too_large.is_cancelled() {
+            Some(response_too_large())
         } else {
             None
         }
@@ -996,14 +1011,19 @@ impl StreamState {
             }
             let outcome = tokio::select! {
                 biased;
-                _ = self.cancel.cancelled() => continue,
                 result = &mut self.worker => {
-                    // Every progress send precedes worker completion. Drain these
-                    // events before the shared JSON result to retain event order.
-                    while let Ok(progress) = self.progress.try_recv() {
-                        self.pending.extend(self.converter.convert(progress));
+                    let result = result.unwrap_or_else(|_| Err(ask_failed()));
+                    // On completion, progress precedes the terminal event. An
+                    // interrupted worker can still be unwinding and sending.
+                    if self.abort_reason().is_none()
+                        && !self.tokens.disconnected.is_cancelled()
+                        && !self.cancel.is_cancelled()
+                    {
+                        while let Ok(progress) = self.progress.try_recv() {
+                            self.pending.extend(self.converter.convert(progress));
+                        }
                     }
-                    Some(result.unwrap_or_else(|_| Err(ask_failed())))
+                    Some(result)
                 },
                 progress = self.progress.recv(), if self.progress_open => {
                     match progress {
@@ -1047,35 +1067,45 @@ fn stream_answer(
     let cancel = CancellationToken::new();
     let (sender, progress) = mpsc::channel(256);
     let overflow = CancellationToken::new();
+    let answer_too_large = CancellationToken::new();
     prepared.execution.events = Some(ProgressEvents {
         sender,
         overflow: overflow.clone(),
+        answer_too_large: answer_too_large.clone(),
+        answer_bytes_left: Arc::new(Mutex::new(sag_protocol::MAX_RESPONSE as usize)),
     });
-    // A slow client can stop Hyper polling the body. The deadline and access
-    // revocation still cancel the worker independently of socket throughput.
+
+    // Resolve the deadline independently of body polling. Like the JSON
+    // response, a ready worker result wins when the deadline is also ready.
+    let worker = spawn_worker(service, prepared, cancel.clone(), started);
     let worker_cancel = cancel.clone();
     let worker_tokens = tokens.clone();
     let worker_overflow = overflow.clone();
-    tokio::spawn(async move {
-        tokio::select! {
-            _ = worker_cancel.cancelled() => return,
-            _ = worker_tokens.disconnected.cancelled() => {},
-            _ = worker_tokens.key.cancelled() => {},
-            _ = worker_tokens.api_enabled.cancelled() => {},
-            _ = worker_tokens.stop.cancelled() => {},
-            _ = worker_overflow.cancelled() => {},
-            _ = tokio::time::sleep_until(deadline) => {},
-        }
+    let worker_answer_too_large = answer_too_large.clone();
+    let worker = tokio::spawn(async move {
+        let error = tokio::select! {
+            biased;
+            result = worker => return result.unwrap_or_else(|_| Err(ask_failed())),
+            _ = worker_cancel.cancelled() => ApiError::stopped(),
+            _ = worker_tokens.disconnected.cancelled() => ApiError::stopped(),
+            _ = worker_tokens.key.cancelled() => ApiError::unauthorized(),
+            _ = worker_tokens.api_enabled.cancelled() => ApiError::stopped(),
+            _ = worker_tokens.stop.cancelled() => ApiError::stopped(),
+            _ = worker_overflow.cancelled() => backpressure_error(),
+            _ = worker_answer_too_large.cancelled() => response_too_large(),
+            _ = tokio::time::sleep_until(deadline) => ask_timeout(),
+        };
         worker_cancel.cancel();
+        Err(error)
     });
     let state = StreamState {
-        worker: spawn_worker(service, prepared, cancel.clone(), started),
+        worker,
         progress,
         overflow,
+        answer_too_large,
         converter: EventConverter { stage: None },
         pending: Default::default(),
         tokens,
-        deadline,
         idle: Instant::now() + Duration::from_secs(15),
         _cancel_on_drop: cancel.clone().drop_guard(),
         cancel,
@@ -1098,11 +1128,47 @@ fn stream_answer(
         .unwrap()
 }
 
+#[cfg(test)]
+pub(super) fn stream_fixture(service: Arc<Service>, deadline: Instant) -> super::HttpResponse {
+    let input: AskRequest =
+        serde_json::from_value(json!({"question":"hello","stream":true})).unwrap();
+    let model = service.store.settings().unwrap().answer.model;
+    let (query, history) = input.into_query("stream-fixture", &model).unwrap();
+    let tool_scope = ToolScope::new(KeyScope::All, &service.store, &[]).unwrap();
+    let permit = service.api.ask_slots.clone().try_acquire_owned().unwrap();
+    let prepared = Prepared {
+        stream: true,
+        query,
+        execution: ApiExecution {
+            history,
+            tool_scope,
+            events: None,
+        },
+        model,
+        permit,
+    };
+    let tokens = StreamTokens {
+        key: CancellationToken::new(),
+        api_enabled: CancellationToken::new(),
+        stop: CancellationToken::new(),
+        disconnected: CancellationToken::new(),
+    };
+    stream_answer(service, prepared, Instant::now(), deadline, tokens)
+}
+
 fn ask_failed() -> ApiError {
     ApiError::new(
         StatusCode::BAD_GATEWAY,
         "ask_failed",
         "SAG 原生问答失败，请检查模型配置",
+    )
+}
+
+fn response_too_large() -> ApiError {
+    ApiError::new(
+        StatusCode::BAD_GATEWAY,
+        "ask_response_too_large",
+        "SAG 回答及引用信息超过响应大小限制",
     )
 }
 
@@ -1114,13 +1180,7 @@ fn add_excerpts<'a>(
     let base = serde_json::to_vec(response)
         .map_err(|_| ask_failed())?
         .len();
-    let mut remaining = limit.checked_sub(base).ok_or_else(|| {
-        ApiError::new(
-            StatusCode::BAD_GATEWAY,
-            "ask_response_too_large",
-            "SAG 回答及引用信息超过响应大小限制",
-        )
-    })?;
+    let mut remaining = limit.checked_sub(base).ok_or_else(response_too_large)?;
     let citations = response["citations"]
         .as_array_mut()
         .ok_or_else(ask_failed)?;

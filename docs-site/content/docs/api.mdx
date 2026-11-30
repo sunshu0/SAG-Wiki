@@ -1,13 +1,13 @@
 ---
 title: "API 文档"
-description: "搜索、文件夹与服务状态接口的参数、响应和错误码。"
+description: "搜索、问答、文件夹与服务状态接口的参数、响应和错误码。"
 ---
 
 首次接入请先阅读 [开启 API 服务](/zh/docs/api-guide#开启服务)，完成服务开启和 Key 配置。
 
 ## 认证
 
-默认基础地址为 `http://服务端IP:24681`，以实际服务配置为准。所有接口均使用 JSON，并要求请求头：
+默认基础地址为 `http://服务端IP:24681`，以实际服务配置为准。所有接口均要求请求头：
 
 ```text
 Authorization: Bearer <API_KEY>
@@ -102,6 +102,22 @@ curl http://127.0.0.1:24681/v1/search \
 | `truncated` | 因响应大小边界减少返回结果时为真，正常按 `limit` 选取结果不算截断 |
 
 没有匹配时返回 `200` 和空数组。索引仍在进行时，可以返回已有内容，搜索响应不增加索引进行标记。接口最多返回 `limit` 个原文片段。深入检索用于组装响应的候选数还受每轮候选数量设置限制。接口不分页、不生成回答或总结。
+
+## 问答
+
+<ApiEndpoint method="POST" path="/v1/ask" />
+
+使用 JSON 提交 `question`（去除首尾空白后 1–2000 个字符）。可选的 `history` 最多 10 轮，每轮依次提供一条 `user` 和一条 `assistant` 消息。可选的 `scope` 最多接受 100 个绝对文件夹或已索引文件路径，范围受 API Key 授权约束。限定范围的原生工具 `list` 和 `grep` 按原文件路径匹配 `pattern`。工具的 `path` 指向单个文件时，以原文件的父目录为基准。
+
+默认返回包含 `answer`、`citations`、`model`、`elapsed_ms` 和 `sag_version` 的 JSON，大小上限为 512 KiB。填写 `"stream": true` 时，成功启动后返回 HTTP 200 和 `text/event-stream`。启动前的错误使用普通 HTTP 状态码和 JSON 错误体。流可包含 `stage`、`reasoning`、`tool` 和 `answer` 进度事件，最后发送 `done` 或 `error`。
+
+按顺序拼接 `answer.delta`，遇到 `replace: true` 时先清空已收到的正文。所有片段按 UTF-8 字节累计，替换片段也计入 512 KiB 上限。超出时服务跳过该片段，返回 `ask_response_too_large`（状态 502）并取消执行。`done` 使用同一个完整 JSON 响应和大小限制。
+
+执行超时的流返回 504。时限内已完成的结果可以稍后读取。API 停用、服务停止或进度积压超过 256 条时，正在执行的流以 503 结束。流执行期间占用问答并发名额，已满时新请求返回 429。
+
+<ApiEndpoint method="GET" path="/v1/ask" />
+
+用同一个 Key 检查问答接口是否可访问，返回 `sag_version`。此请求无需执行问答或调用模型。
 
 ## 文件夹
 
