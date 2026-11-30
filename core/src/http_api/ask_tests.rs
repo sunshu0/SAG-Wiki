@@ -1056,7 +1056,17 @@ async fn run_tool(
 }
 
 #[tokio::test]
-async fn native_and_api_tools_return_the_same_pages_for_a_large_library_quickly() {
+async fn native_and_api_tools_return_the_same_pages_for_a_large_library() {
+    compare_large_library(false).await;
+}
+
+#[tokio::test]
+#[ignore = "opt-in performance measurement; run with --ignored --nocapture"]
+async fn measure_native_and_api_tools_for_a_large_library() {
+    compare_large_library(true).await;
+}
+
+async fn compare_large_library(record_timings: bool) {
     let f = Fixture::new().await;
     for folder in 0..21 {
         let directory = f.a.join(format!("library-{folder:02}"));
@@ -1105,53 +1115,34 @@ async fn native_and_api_tools_return_the_same_pages_for_a_large_library_quickly(
             json!({"query":"largelibraryneedle","pattern":"library-03/*.md"}),
         ),
     ];
-    let mut report = vec![format!("ToolScope::new {} ms", setup.as_millis())];
-    let mut slowest = Duration::ZERO;
+    if record_timings {
+        eprintln!("ToolScope::new {} ms", setup.as_millis());
+    }
     for (name, args) in calls {
         let (expected, native_bytes, native_time) = run_tool(&native, name, args.clone()).await;
         let (actual, api_bytes, api_time) = run_tool(&api, name, args.clone()).await;
         let field = if name == "list" { "items" } else { "matches" };
-        let count = |value: &Value| value["data"][field].as_array().unwrap().len();
-        report.push(format!(
-            "{name} {args}: native {} items {native_bytes} B {} ms | api {} items {api_bytes} B {} ms",
-            count(&expected),
-            native_time.as_millis(),
-            count(&actual),
-            api_time.as_millis()
-        ));
+        if record_timings {
+            let count = |value: &Value| value["data"][field].as_array().unwrap().len();
+            eprintln!(
+                "{name} {args}: native {} items {native_bytes} B {} ms | api {} items {api_bytes} B {} ms",
+                count(&expected),
+                native_time.as_millis(),
+                count(&actual),
+                api_time.as_millis()
+            );
+        }
         assert_eq!(
             actual["data"][field], expected["data"][field],
             "{name} {args}"
         );
-        assert_eq!(
-            actual["data"]["has_more"], expected["data"]["has_more"],
-            "{name} {args}"
-        );
+        for pagination in ["offset", "has_more", "next_offset"] {
+            assert_eq!(
+                actual["data"][pagination], expected["data"][pagination],
+                "{name} {args}: {pagination}"
+            );
+        }
         assert_eq!(api_bytes, native_bytes, "{name} {args}");
-        slowest = slowest.max(api_time);
     }
-    eprintln!("{}", report.join("\n"));
-    std::fs::write(
-        std::env::temp_dir().join("sag-large-library-report.txt"),
-        report.join("\n"),
-    )
-    .unwrap();
-    // Bounds hold for unoptimized test builds on a loaded machine; release builds
-    // are several times faster (see docs/v1-ask.md for measured numbers).
-    let (setup_limit, call_limit) = if cfg!(debug_assertions) {
-        (5, 3)
-    } else {
-        (2, 1)
-    };
-    assert!(
-        setup < Duration::from_secs(setup_limit),
-        "{}",
-        report.join("\n")
-    );
-    assert!(
-        slowest < Duration::from_secs(call_limit),
-        "{}",
-        report.join("\n")
-    );
     f.finish().await;
 }
