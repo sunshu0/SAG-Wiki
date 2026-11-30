@@ -1,13 +1,13 @@
 ---
 title: "API reference"
-description: "Parameters, responses and errors for search, question answering, folders and service status."
+description: "Parameters, responses and errors for search, folders and service status."
 ---
 
 Follow [Start the API service](/en/docs/api-guide#start-the-service) to enable the service and configure a key.
 
 ## Authentication
 
-The default base address is `http://SERVER_IP:24681`; use the actual service configuration. All endpoints require the following header.
+The default base address is `http://SERVER_IP:24681`; use the actual service configuration. All endpoints use JSON and require:
 
 ```text
 Authorization: Bearer <API_KEY>
@@ -102,22 +102,6 @@ curl http://127.0.0.1:24681/v1/search \
 | `truncated` | True when a response-size boundary reduces results; selecting the top `limit` results is not truncation |
 
 No matches returns `200` with an empty array. Already indexed content can be searched while indexing continues, with no indexing-in-progress marker in search responses. The endpoint returns up to `limit` source passages. For deep search, the per-round candidate setting also caps the number of candidates used to assemble the response. The endpoint provides no pagination, generated answers or summaries.
-
-## Question answering
-
-<ApiEndpoint method="POST" path="/v1/ask" />
-
-Send a JSON `question` of 1–2,000 characters after trimming whitespace. Optionally send `history` with up to 10 turns, each containing a `user` message followed by an `assistant` message. The optional `scope` accepts up to 100 absolute folder or indexed file paths within the API key's grants. In a restricted scope, the native `list` and `grep` tools match `pattern` against original file paths. When a tool's `path` points to one file, the pattern uses that original file's parent directory as its base.
-
-The default response is JSON containing `answer`, `citations`, `model`, `elapsed_ms` and `sag_version`, with a 512 KiB size limit. Set `"stream": true` to receive HTTP 200 with `text/event-stream` when the stream starts. Errors before the stream starts use ordinary HTTP status codes and JSON error bodies. The stream can send `stage`, `reasoning`, `tool` and `answer` progress events, followed by `done` or `error`.
-
-Append each `answer.delta` in order. Clear the current answer first when the event has `replace: true`. The 512 KiB limit counts UTF-8 bytes across all deltas, including replacements. If a delta would exceed the limit, the service skips it, returns `ask_response_too_large` with status 502 and cancels execution. The `done` event uses the same complete JSON response and size limit as the default response.
-
-If execution times out, the stream returns 504. Results completed within the deadline can be read later. Disabling the API, stopping the service or exceeding the queue of 256 buffered progress updates ends in-flight streams with 503. An active stream holds an ask concurrency slot during execution. New requests receive 429 when all slots are in use.
-
-<ApiEndpoint method="GET" path="/v1/ask" />
-
-Use the same key to check whether the ask endpoint is accessible. This returns `sag_version` without running a question or calling the model.
 
 ## Folders
 

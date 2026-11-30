@@ -27,28 +27,59 @@ pub(crate) struct ApiExecution {
     pub(crate) events: Option<ProgressEvents>,
 }
 
+const MAX_REASONING_BYTES: usize = 512 * 1024;
+
+struct ProgressBudget {
+    answer_bytes: usize,
+    reasoning_bytes_left: usize,
+    stage: Option<(String, usize)>,
+}
+
 #[derive(Clone)]
 pub(crate) struct ProgressEvents {
     sender: mpsc::Sender<Progress>,
     overflow: CancellationToken,
     answer_too_large: CancellationToken,
-    answer_bytes_left: Arc<Mutex<usize>>,
+    budget: Arc<Mutex<ProgressBudget>>,
 }
 
 impl ProgressEvents {
     pub(crate) fn send(&self, mut progress: Progress) {
+        // Keep accounting and enqueueing in the same order across all senders.
+        let mut budget = self.budget.lock().unwrap();
         if self.overflow.is_cancelled() || self.answer_too_large.is_cancelled() {
             return;
         }
         if let Some(delta) = &progress.delta {
-            // Replacements consume the same budget as appends: both are sent
-            // over the wire, even if the client discards an earlier draft.
-            let mut remaining = self.answer_bytes_left.lock().unwrap();
-            if delta.len() > *remaining {
+            let answer_bytes = if progress.replace {
+                delta.len()
+            } else {
+                budget.answer_bytes.saturating_add(delta.len())
+            };
+            if answer_bytes > sag_protocol::MAX_RESPONSE as usize {
                 self.answer_too_large.cancel();
                 return;
             }
-            *remaining -= delta.len();
+            budget.answer_bytes = answer_bytes;
+        }
+        let stage_changed = !budget
+            .stage
+            .as_ref()
+            .is_some_and(|(stage, count)| stage == &progress.stage && *count == progress.count);
+        if let Some(delta) = &progress.reasoning_delta {
+            if budget.reasoning_bytes_left == 0 || delta.len() > budget.reasoning_bytes_left {
+                budget.reasoning_bytes_left = 0;
+                progress.reasoning_delta = None;
+                // A suppressed reasoning delta must not fill the queue on its own.
+                if !stage_changed && progress.delta.is_none() && progress.tool.is_none() {
+                    return;
+                }
+            } else {
+                budget.reasoning_bytes_left -= delta.len();
+            }
+        }
+        if stage_changed {
+            budget.stage = Some((progress.stage.clone(), progress.count));
         }
         if let Some(tool) = &mut progress.tool {
             tool.call.query.clear();
@@ -1062,22 +1093,39 @@ fn stream_answer(
     deadline: Instant,
     tokens: StreamTokens,
 ) -> super::HttpResponse {
+    stream_response(deadline, tokens, |events, cancel| {
+        prepared.execution.events = Some(events);
+        spawn_worker(service, prepared, cancel, started)
+    })
+}
+
+fn stream_response(
+    deadline: Instant,
+    tokens: StreamTokens,
+    spawn: impl FnOnce(ProgressEvents, CancellationToken) -> JoinHandle<Result<Value, ApiError>>,
+) -> super::HttpResponse {
     // The response body owns this token independently of handle_http's guard.
     // Dropping the body cancels the native query even on a half-closed socket.
     let cancel = CancellationToken::new();
     let (sender, progress) = mpsc::channel(256);
     let overflow = CancellationToken::new();
     let answer_too_large = CancellationToken::new();
-    prepared.execution.events = Some(ProgressEvents {
-        sender,
-        overflow: overflow.clone(),
-        answer_too_large: answer_too_large.clone(),
-        answer_bytes_left: Arc::new(Mutex::new(sag_protocol::MAX_RESPONSE as usize)),
-    });
+    let worker = spawn(
+        ProgressEvents {
+            sender,
+            overflow: overflow.clone(),
+            answer_too_large: answer_too_large.clone(),
+            budget: Arc::new(Mutex::new(ProgressBudget {
+                answer_bytes: 0,
+                reasoning_bytes_left: MAX_REASONING_BYTES,
+                stage: None,
+            })),
+        },
+        cancel.clone(),
+    );
 
     // Resolve the deadline independently of body polling. Like the JSON
     // response, a ready worker result wins when the deadline is also ready.
-    let worker = spawn_worker(service, prepared, cancel.clone(), started);
     let worker_cancel = cancel.clone();
     let worker_tokens = tokens.clone();
     let worker_overflow = overflow.clone();
@@ -1127,6 +1175,10 @@ fn stream_answer(
         .body(StreamBody::new(frames).boxed())
         .unwrap()
 }
+
+#[cfg(test)]
+#[path = "ask_stream_state_tests.rs"]
+mod stream_state_tests;
 
 #[cfg(test)]
 pub(super) fn stream_fixture(service: Arc<Service>, deadline: Instant) -> super::HttpResponse {
