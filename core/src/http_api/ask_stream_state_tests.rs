@@ -165,6 +165,76 @@ async fn streaming_reasoning_budget_drops_only_reasoning_after_limit() {
     assert_eq!(frames.last().unwrap().1["answer"], "visible");
 }
 
+fn tool_progress(id: &str, name: &str, query: &str, finished: bool, elapsed_ms: Option<u64>) -> Progress {
+    Progress {
+        tool: Some(crate::types::ToolProgress {
+            call: ToolCallRecord {
+                id: id.into(),
+                answer_offset: Some(0),
+                query: query.into(),
+                source_count: 1,
+                elapsed_ms,
+                tool_name: Some(name.into()),
+                server_name: Some("SAG".into()),
+                is_error: false,
+                denied: false,
+                skipped: false,
+                result: Some(json!({"content":[{"type":"text","text":"原文片段 secret-body"}]})),
+                error: Some(r"无法读取 C:\Users\孙硕\secret".into()),
+            },
+            finished,
+        }),
+        ..progress()
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn streaming_tool_events_carry_safe_summary_and_finished_elapsed() {
+    let response = stream_response(
+        Instant::now() + Duration::from_secs(120),
+        tokens(),
+        |events, _| {
+            tokio::spawn(async move {
+                let list = json!({"path":r"C:\Users\孙硕\kb\IEA\marker-full"}).to_string();
+                events.send(tool_progress("l", "list", &list, false, None));
+                events.send(tool_progress("l", "list", &list, true, Some(5)));
+                let search = json!({"query":r"电力行业 清洁能源转型 D:\pf-handoff\sag-data\x.md"}).to_string();
+                events.send(tool_progress("s", "search", &search, false, None));
+                events.send(tool_progress("s", "search", &search, true, Some(2400)));
+                let math = json!({"expression":"1+1"}).to_string();
+                // Elapsed time is only reported on the finished event.
+                events.send(tool_progress("m", "calculate", &math, false, Some(9)));
+                events.send(tool_progress("m", "calculate", &math, true, None));
+                Ok(json!({"answer":"ok"}))
+            })
+        },
+    );
+    let frames = read_events(response).await;
+    let tools: Vec<_> = frames
+        .iter()
+        .filter(|(name, _)| name == "tool")
+        .map(|(_, value)| value)
+        .collect();
+    assert_eq!(tools.len(), 6);
+    assert_eq!(tools[0], &json!({"id":"l","name":"list","finished":false,"summary":"marker-full"}));
+    assert_eq!(
+        tools[1],
+        &json!({"id":"l","name":"list","finished":true,"summary":"marker-full","elapsed_ms":5})
+    );
+    assert_eq!(tools[2]["summary"], "电力行业 清洁能源转型");
+    assert!(tools[2].get("elapsed_ms").is_none());
+    assert_eq!(tools[3]["elapsed_ms"], 2400);
+    assert_eq!(tools[4], &json!({"id":"m","name":"calculate","finished":false}));
+    assert_eq!(tools[5], &json!({"id":"m","name":"calculate","finished":true}));
+    for tool in &tools {
+        let text = tool.to_string();
+        assert!(tool.get("result").is_none() && tool.get("error").is_none());
+        for leaked in ["C:", "D:", "孙硕", "Users", "pf-handoff", "sag-data", "secret", "原文片段", "1+1"] {
+            assert!(!text.contains(leaked), "{text} leaked {leaked}");
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn streaming_deadline_returns_504_while_worker_ignores_cancel() {
     assert_stream_deadline(0).await;

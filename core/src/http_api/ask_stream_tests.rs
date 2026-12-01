@@ -158,6 +158,7 @@ async fn streaming_tool_start_finish_and_answer_replacement_retain_citations() {
     let key = scoped_key(&f, json!([f.a])).await;
     let listener = prepare_answer(&f, false).await;
     let path = f.a.join("sub").join("two.md");
+    let full = path.to_string_lossy().into_owned();
     let model = tokio::spawn(async move {
         let (stream, _) = next_request(&listener).await;
         send_delta(
@@ -191,10 +192,23 @@ async fn streaming_tool_start_finish_and_answer_replacement_retain_citations() {
     assert_eq!(tools[0]["name"], "read");
     assert_eq!(tools[0]["finished"], false);
     assert_eq!(tools[1]["finished"], true);
+    let parent = f.a.join("sub").to_string_lossy().into_owned();
+    let root = f.a.to_string_lossy().into_owned();
     for tool in &tools {
-        assert!(tool.get("result").is_none() && tool.get("summary").is_none());
-        assert!(!tool.to_string().contains("nested steps") && !tool.to_string().contains("two.md"));
+        // Only the bare file name is shown; the host path, its parent folders
+        // and the document text never reach the stream.
+        assert!(tool.get("result").is_none() && tool.get("error").is_none());
+        assert_eq!(tool["summary"], "two.md");
+        let text = tool.to_string();
+        assert!(!text.contains("nested steps"), "{text}");
+        for leaked in [&parent, &root, &full] {
+            assert!(!text.contains(leaked.as_str()), "{text}");
+            assert!(!text.contains(&leaked.replace('\\', "\\\\")), "{text}");
+        }
+        assert!(!text.contains("sub") && !text.contains('\\') && !text.contains('/'), "{text}");
     }
+    assert!(tools[0].get("elapsed_ms").is_none());
+    assert!(tools[1]["elapsed_ms"].as_u64().is_some());
     let mut answer = String::new();
     let mut replaced = false;
     for (_, value) in events.iter().filter(|(name, _)| name == "answer") {

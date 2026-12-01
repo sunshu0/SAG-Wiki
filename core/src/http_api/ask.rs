@@ -2,7 +2,7 @@
 use super::{access::KeyScope, ApiError, Incoming, Request, StatusCode, Store};
 use crate::{
     service::Service,
-    types::{Candidate, Message, Progress},
+    types::{Candidate, Message, Progress, ToolCallRecord},
 };
 use anyhow::{anyhow, ensure, Result};
 use http_body_util::{BodyExt, Limited, StreamBody};
@@ -82,13 +82,103 @@ impl ProgressEvents {
             budget.stage = Some((progress.stage.clone(), progress.count));
         }
         if let Some(tool) = &mut progress.tool {
-            tool.call.query.clear();
+            // Only a display summary survives: a bare file or folder name, or the
+            // search terms before any path-like input.
+            tool.call.query = tool_summary(&tool.call).unwrap_or_default();
             tool.call.result = None;
             tool.call.error = None;
         }
         if self.sender.try_send(progress).is_err() {
             self.overflow.cancel();
         }
+    }
+}
+
+const MAX_SUMMARY_CHARS: usize = 160;
+const MAX_NAME_CHARS: usize = 120;
+
+/// A display-only summary of a tool call for the public stream. Never carries a
+/// host path prefix, file contents, results or errors; unknown tools get none.
+pub(crate) fn tool_summary(call: &ToolCallRecord) -> Option<String> {
+    // Calls without a server are the legacy built-in search with a plain query.
+    let kind = if call.server_name.is_none() {
+        "search"
+    } else if call.server_name.as_deref() == Some("SAG") {
+        call.tool_name.as_deref().unwrap_or_default()
+    } else {
+        return None;
+    };
+    let arguments = serde_json::from_str::<Value>(&call.query).ok();
+    let field = |name: &str| {
+        arguments
+            .as_ref()
+            .and_then(|value| value.get(name))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+    };
+    let summary = match kind {
+        "list" => Some(
+            field("path")
+                .and_then(|path| safe_name(&path))
+                .unwrap_or_else(|| "文件夹".into()),
+        ),
+        "read" => field("path").and_then(|path| safe_name(&path)),
+        "search" | "grep" => {
+            let query = match &arguments {
+                Some(Value::Object(_)) => field("query").or_else(|| field("pattern")),
+                _ if call.server_name.is_none() => Some(call.query.clone()),
+                _ => None,
+            };
+            query.map(|query| clip(&strip_paths(&query), MAX_SUMMARY_CHARS))
+        }
+        _ => None,
+    };
+    summary.filter(|text| !text.is_empty())
+}
+
+/// The last meaningful segment of a path, or None for an empty path or a root.
+fn safe_name(path: &str) -> Option<String> {
+    let path = path.trim().trim_end_matches(['/', '\\']);
+    let name = path
+        .split(['/', '\\'])
+        .map(str::trim)
+        .next_back()?;
+    if matches!(name, "" | "." | ".." | "?" | "~") || name.contains(':') {
+        return None;
+    }
+    let folded = name.to_ascii_lowercase();
+    if folded.contains("%2f") || folded.contains("%5c") {
+        return None;
+    }
+    let name = clip(name, MAX_NAME_CHARS);
+    (!name.is_empty()).then_some(name)
+}
+
+/// An unquoted path can contain spaces, so its endpoint in a query is unknown.
+/// Keep the words before the first path-like token and suppress the remainder.
+fn strip_paths(text: &str) -> String {
+    text.split_whitespace()
+        .take_while(|token| {
+            let token = token.to_ascii_lowercase();
+            !token.contains(['/', '\\', ':']) && !token.contains("%2f") && !token.contains("%5c")
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Collapses control characters and truncates on a character boundary.
+fn clip(text: &str, max: usize) -> String {
+    let clean: String = text
+        .chars()
+        .map(|character| if character.is_control() { ' ' } else { character })
+        .collect();
+    let clean = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+    if clean.chars().count() <= max {
+        clean
+    } else {
+        let mut cut: String = clean.chars().take(max - 1).collect();
+        cut.push('…');
+        cut
     }
 }
 
@@ -945,16 +1035,22 @@ impl EventConverter {
         // reasoning_block is a cumulative snapshot of reasoning_delta, so it is
         // deliberately ignored to avoid duplicating the reasoning text.
         if let Some(tool) = progress.tool {
-            // No result, error chain or path is forwarded. Omitting the optional
-            // parameter summary also protects paths embedded in free-text queries.
-            frames.push(event(
-                "tool",
-                json!({
-                    "id":tool.call.id,
-                    "name":tool.call.tool_name.unwrap_or_else(|| "SAG".into()),
-                    "finished":tool.finished,
+            // No result, error chain or host path is forwarded. ProgressEvents
+            // has already replaced the parameters with a sanitized summary.
+            let mut value = json!({
+                "id":tool.call.id,
+                "name":tool.call.tool_name.unwrap_or_else(|| {
+                    if tool.call.server_name.is_none() { "search".into() } else { "SAG".into() }
                 }),
-            ));
+                "finished":tool.finished,
+            });
+            if !tool.call.query.is_empty() {
+                value["summary"] = json!(tool.call.query);
+            }
+            if let Some(elapsed) = tool.call.elapsed_ms.filter(|_| tool.finished) {
+                value["elapsed_ms"] = json!(elapsed);
+            }
+            frames.push(event("tool", value));
         }
         if let Some(delta) = progress.delta {
             let mut value = json!({"delta":delta});
@@ -1310,5 +1406,98 @@ mod tests {
             "{message}"
         );
         assert_eq!(tool_error(&denied()), "该路径不在 API Key 允许的索引范围内");
+    }
+
+    fn call(tool: Option<&str>, query: &str) -> ToolCallRecord {
+        ToolCallRecord {
+            id: "c".into(),
+            answer_offset: None,
+            query: query.into(),
+            source_count: 0,
+            elapsed_ms: None,
+            tool_name: tool.map(Into::into),
+            server_name: tool.map(|_| "SAG".into()),
+            is_error: false,
+            denied: false,
+            skipped: false,
+            result: None,
+            error: None,
+        }
+    }
+
+    fn summary(tool: Option<&str>, arguments: Value) -> Option<String> {
+        tool_summary(&call(tool, &arguments.to_string()))
+    }
+
+    #[test]
+    fn tool_summary_keeps_only_last_path_segment_for_list_and_read() {
+        let cases = [
+            (r"C:\Users\孙硕\kb\IEA\marker-full", "marker-full"),
+            (r"D:\data\IEA\", "IEA"),
+            (r"\\?\D:\pf\reports\report.pdf.md", "report.pdf.md"),
+            ("/Users/alice/kb/reports", "reports"),
+            ("IEA/marker-full", "marker-full"),
+            ("//server/share/kb/IEA", "IEA"),
+        ];
+        for (path, name) in cases {
+            assert_eq!(summary(Some("list"), json!({"path":path})).as_deref(), Some(name), "{path}");
+            assert_eq!(summary(Some("read"), json!({"path":path})).as_deref(), Some(name), "{path}");
+        }
+        for root in ["", "/", "C:\\", r"\\?\C:\", ".", "~"] {
+            assert_eq!(summary(Some("list"), json!({"path":root})).as_deref(), Some("文件夹"), "{root}");
+            assert_eq!(summary(Some("read"), json!({"path":root})), None, "{root}");
+        }
+        assert_eq!(summary(Some("list"), json!({"pattern":"*.md"})).as_deref(), Some("文件夹"));
+        assert_eq!(summary(Some("read"), json!({})), None);
+        let long = "名".repeat(300);
+        let name = summary(Some("read"), json!({"path":format!("C:/kb/{long}")})).unwrap();
+        assert_eq!(name.chars().count(), MAX_NAME_CHARS);
+        assert!(name.ends_with('…'));
+    }
+
+    #[test]
+    fn tool_summary_strips_absolute_paths_from_queries() {
+        let windows = summary(
+            Some("search"),
+            json!({"query":r"电力行业 清洁能源转型 C:\Users\孙硕\My Docs\IEA\report.pdf 对比","path":r"C:\Users\孙硕"}),
+        )
+        .unwrap();
+        assert_eq!(windows, "电力行业 清洁能源转型");
+        let unix = summary(Some("grep"), json!({"query":"needle /Users/alice/private/notes.md tail"})).unwrap();
+        assert_eq!(unix, "needle");
+        let verbatim = summary(Some("grep"), json!({"query":r"x \\?\D:\secret\a.md y file:///E:/kb/b.md"})).unwrap();
+        assert_eq!(verbatim, "x");
+        assert_eq!(strip_paths(r#"term path="/Users/alice/My Private Files/notes.md" tail"#), "term");
+        assert_eq!(strip_paths("term (C:/Users/Alice/My Private Folder/notes.md) tail"), "term");
+        assert_eq!(strip_paths("term encoded=%2FUsers%2Falice"), "term");
+        assert_eq!(summary(Some("grep"), json!({"pattern":"*.pdf.md"})).as_deref(), Some("*.pdf.md"));
+        for text in [&windows, &unix, &verbatim] {
+            for leaked in ["C:", "D:", "E:", "Users", "孙硕", "alice", "secret", "private", "My Docs", "\\"] {
+                assert!(!text.contains(leaked), "{text} leaked {leaked}");
+            }
+        }
+        // The legacy built-in search records the plain query, not JSON.
+        assert_eq!(
+            tool_summary(&call(None, "电力行业\n清洁能源 D:\\kb\\x.md")).as_deref(),
+            Some("电力行业 清洁能源")
+        );
+        let long = summary(Some("search"), json!({"query":"检".repeat(400)})).unwrap();
+        assert_eq!(long.chars().count(), MAX_SUMMARY_CHARS);
+        assert!(long.ends_with('…'));
+        assert_eq!(summary(Some("search"), json!({"query":"   "})), None);
+    }
+
+    #[test]
+    fn tool_summary_omits_other_tools_and_unparsed_arguments() {
+        let mut external = call(Some("search"), r#"{"query":"external arguments"}"#);
+        external.server_name = Some("external".into());
+        assert_eq!(tool_summary(&external), None);
+        assert_eq!(summary(Some("read"), json!({"path":"C:relative.txt"})), None);
+        assert_eq!(summary(Some("read"), json!({"path":"/secret/.."})), None);
+        assert_eq!(summary(Some("calculate"), json!({"expression":"C:\\secret"})), None);
+        assert_eq!(summary(Some("getTime"), json!({})), None);
+        assert_eq!(tool_summary(&call(Some("search"), "not json C:\\secret")), None);
+        assert_eq!(tool_summary(&call(Some("read"), "{\"path\":")), None);
+        assert_eq!(tool_summary(&call(Some("list"), "garbage")).as_deref(), Some("文件夹"));
     }
 }
