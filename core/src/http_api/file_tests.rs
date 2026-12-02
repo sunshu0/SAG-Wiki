@@ -256,7 +256,7 @@ async fn file_reads_indexed_legacy_encodings_and_text_controls() {
         let indexed = crate::document_text::decode(&bytes).unwrap().body;
         assert_eq!(indexed, expected, "{name}");
         let readable = indexed.replace(['\u{c}', '\u{b}', '\u{1b}'], "\u{fffd}");
-        let lines: Vec<_> = readable.lines().collect();
+        let lines = indexed_lines(&readable);
         let path = f.a.join(name);
         let page = f.read(json!({"path":path})).await;
         assert_eq!(page["lines"], json!(lines), "{name}");
@@ -306,7 +306,19 @@ async fn file_rejects_indexed_path_retargeted_outside_its_root() {
     f.service.finish().await.unwrap();
 }
 
+fn indexed_lines(text: &str) -> Vec<&str> {
+    crate::text::Lines::new(text)
+        .spans
+        .into_iter()
+        .map(|(start, end)| &text[start..end])
+        .collect()
+}
+
 fn page(input: &str, start_line: usize, max_lines: usize) -> FilePage {
+    page_bytes(input.as_bytes(), start_line, max_lines)
+}
+
+fn page_bytes(input: &[u8], start_line: usize, max_lines: usize) -> FilePage {
     let mut page = FilePage {
         path: String::new(),
         title: String::new(),
@@ -320,7 +332,7 @@ fn page(input: &str, start_line: usize, max_lines: usize) -> FilePage {
         lines: vec![],
     };
     read_lines(
-        io::Cursor::new(input.as_bytes()),
+        io::Cursor::new(input),
         &mut page,
         max_lines,
         &CancellationToken::new(),
@@ -352,5 +364,72 @@ fn file_byte_budget_preserves_line_and_utf8_boundaries() {
 
     let many = "line\n".repeat(401);
     assert_eq!(page(&many, 1, 400).end_line, 400);
-    assert_eq!(page(&many, 401, 400).lines, ["line"]);
+    assert_eq!(page(&many, 401, 400).lines, ["line", ""]);
+}
+
+#[test]
+fn file_matches_index_line_endings_including_final_spans() {
+    for text in [
+        "L1\rL2\rL3\nL4",
+        "A\r\r\nB\r\nC",
+        "x\n",
+        "x\r",
+        "x\r\n",
+        "\r",
+        "\n",
+        "\r\n",
+        "x\r\r\n",
+    ] {
+        let expected = indexed_lines(text);
+        let all = page(text, 1, 400);
+        assert_eq!(all.lines, expected, "{text:?}");
+        assert_eq!(all.total_lines, expected.len(), "{text:?}");
+        for (index, line) in expected.iter().enumerate() {
+            let single = page(text, index + 1, 1);
+            assert_eq!(single.lines, [*line], "{text:?}");
+            assert_eq!(single.has_more, index + 1 < expected.len(), "{text:?}");
+        }
+    }
+}
+
+#[test]
+fn file_matches_index_when_cr_ends_a_read_block() {
+    let prefix = "a".repeat(CHUNK_BYTES - 1);
+    for suffix in ["\r\nnext", "\rnext", "\r"] {
+        let text = format!("{prefix}{suffix}");
+        let expected = indexed_lines(&text);
+        let all = page(&text, 1, 400);
+        assert_eq!(all.lines, expected);
+        assert_eq!(all.total_lines, expected.len());
+        assert_eq!(page(&text, 2, 1).lines, [expected[1]]);
+    }
+}
+
+#[test]
+fn file_decodes_gbk_character_across_read_blocks() {
+    let prefix = "a".repeat(CHUNK_BYTES - 1);
+    let text = format!("{prefix}汉字\r\n第二行：这里是一份用于验证读取编码的中文样例。");
+    let bytes = encoding_rs::GBK.encode(&text).0;
+    assert!(bytes.len() > CHUNK_BYTES);
+    assert_eq!(
+        &bytes[CHUNK_BYTES - 1..CHUNK_BYTES + 1],
+        encoding_rs::GBK.encode("汉").0.as_ref()
+    );
+    let decoded = crate::document_text::decode(&bytes).unwrap().body;
+    assert_eq!(decoded, text);
+    let page = page_bytes(&bytes, 1, 400);
+    assert_eq!(page.lines, indexed_lines(&decoded));
+}
+
+#[test]
+fn file_detects_gbk_after_an_ascii_declaration_window() {
+    let prefix = "a".repeat(DECLARATION_BYTES);
+    let text = format!("{prefix}\n这是一个中文原文读取测试，文件前面只使用英文字母。\r最后一行");
+    let bytes = encoding_rs::GBK.encode(&text).0;
+    assert!(bytes[..DECLARATION_BYTES].is_ascii());
+    let decoded = crate::document_text::decode(&bytes).unwrap().body;
+    assert_eq!(decoded, text);
+    let page = page_bytes(&bytes, 2, 400);
+    assert_eq!(page.lines, indexed_lines(&decoded)[1..]);
+    assert_eq!(page.total_lines, 3);
 }

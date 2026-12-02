@@ -467,7 +467,8 @@ fn read_lines(
         .seek(SeekFrom::Start(bom as u64))
         .map_err(|_| unreadable())?;
     let mut decoder = encoding.new_decoder_without_bom_handling();
-    let mut in_line = false;
+    let mut has_text = false;
+    let mut pending_cr = false;
     let mut line = String::new();
     let mut line_bytes = 3; // JSON quotes and possible array separator.
     let mut remaining = MAX_PAGE_BYTES;
@@ -485,10 +486,15 @@ fn read_lines(
         if text.contains('\0') {
             return Err(unreadable());
         }
-        for part in text.split_inclusive('\n') {
-            in_line = true;
-            let finished = part.ends_with('\n');
-            let content = part.strip_suffix('\n').unwrap_or(part);
+        has_text |= !text.is_empty();
+        for part in text.split_inclusive(['\r', '\n']) {
+            // A CR already ended the line. Skip its LF even if the decoder
+            // delivers it in a later block.
+            if std::mem::replace(&mut pending_cr, part.ends_with('\r')) && part == "\n" {
+                continue;
+            }
+            let content = part.strip_suffix(['\r', '\n']).unwrap_or(part);
+            let finished = content.len() != part.len();
             let eligible = page.total_lines >= page.start_line - 1
                 && page.lines.len() < max_lines
                 && !page.truncated_by_bytes;
@@ -500,7 +506,7 @@ fn read_lines(
                 // including text with many tabs, quotes, or backslashes.
                 for character in content.chars() {
                     let (character, bytes) = match character {
-                        '\t' | '\r' | '"' | '\\' => (character, 2),
+                        '\t' | '"' | '\\' => (character, 2),
                         character if character.is_control() => ('\u{fffd}', 3),
                         character => (character, character.len_utf8()),
                     };
@@ -515,9 +521,6 @@ fn read_lines(
             if finished {
                 if eligible {
                     if !too_long || page.lines.is_empty() {
-                        if !too_long && line.ends_with('\r') {
-                            line.pop();
-                        }
                         page.lines.push(std::mem::take(&mut line));
                         remaining -= line_bytes;
                     }
@@ -526,18 +529,20 @@ fn read_lines(
                 page.total_lines += 1;
                 line_bytes = 3;
                 too_long = false;
-                in_line = false;
             }
         }
         if last {
             break;
         }
     }
-    if in_line {
+    // For nonempty text, the index always counts the final span, including
+    // the empty one after a trailing newline. An empty document has no rows.
+    if has_text {
         if page.total_lines >= page.start_line - 1
             && page.lines.len() < max_lines
             && !page.truncated_by_bytes
         {
+            too_long |= line_bytes > remaining;
             if !too_long || page.lines.is_empty() {
                 page.lines.push(line);
             }
