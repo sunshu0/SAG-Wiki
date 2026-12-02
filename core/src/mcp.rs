@@ -87,6 +87,11 @@ async fn connect(
         if server.transport == "stdio" {
             let mut command = tokio::process::Command::new(&server.command);
             command.args(&server.args);
+            #[cfg(windows)]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
             // A child server only learns the proxy from its environment. A server whose own
             // variables name a proxy keeps them untouched, including a direct-mode NO_PROXY.
             let proxy_var = |name: &str| matches!(name.to_ascii_uppercase().as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY");
@@ -268,6 +273,46 @@ pub(crate) mod tests {
             )],
             ..Default::default()
         }
+    }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn stdio_mcp_runs_without_a_visible_console_window() {
+        let mut server = local_server();
+        server.args.splice(
+            ..0,
+            [
+                "-c".into(),
+                r#"
+import ctypes
+from ctypes import wintypes
+import runpy
+import sys
+
+get_console_window = ctypes.windll.kernel32.GetConsoleWindow
+get_console_window.restype = wintypes.HWND
+window = get_console_window()
+if window and ctypes.windll.user32.IsWindowVisible(wintypes.HWND(window)):
+    sys.exit("stdio MCP child has a visible console window")
+runpy.run_path(sys.argv[1], run_name="__main__")
+"#
+                .into(),
+            ],
+        );
+        let token = CancellationToken::new();
+        let session = McpSession::open(
+            vec![(server, McpCredentials::default())],
+            &reqwest::Client::new(),
+            5,
+            &token,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let result = session
+            .call("mcp_0_0", json!({"text": "hello"}), &token)
+            .await
+            .unwrap();
+        assert_eq!(result["content"][0]["text"], "hello");
     }
     #[test]
     fn request_scope_replaces_credential_value_and_preserves_empty_json() {
