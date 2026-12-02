@@ -1,5 +1,7 @@
 //! Read bounded pages from an authorized, indexed document.
 use super::{ApiError, KeyScope, Service, Store};
+use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
+use encoding_rs::{DecoderResult, Encoding, UTF_8};
 use http_body_util::{BodyExt, Limited};
 use hyper::{body::Incoming, Request, StatusCode};
 use rusqlite::OptionalExtension;
@@ -7,9 +9,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Read},
+    io::{self, Read, Seek, SeekFrom},
     path::{Component, Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::Duration,
 };
 use tokio::time::{timeout_at, Instant};
@@ -18,6 +20,14 @@ use tokio_util::sync::CancellationToken;
 const MAX_LINES: usize = 400;
 const MAX_PAGE_BYTES: usize = 256 * 1024;
 const DEADLINE: Duration = Duration::from_secs(15);
+const CHUNK_BYTES: usize = 32 * 1024;
+const DECLARATION_BYTES: usize = 4096;
+// Keep the declaration syntax and search window in sync with document_text::decode.
+static DECLARATION: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+    r#"(?i)(?:\A(?:[^\r\n]*\r?\n)?[ \t]*\#[^\r\n]*?coding\s*[:=]\s*|<meta\b[^>]*?charset\s*=\s*["']?|\A<\?xml\b[^>]*?encoding\s*=\s*["'])([a-z0-9._-]+)"#
+).unwrap()
+});
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,7 +77,7 @@ fn unreadable() -> ApiError {
     ApiError::new(
         StatusCode::UNPROCESSABLE_ENTITY,
         "file_unreadable",
-        "无法读取文档的 UTF-8 正文",
+        "无法将该文档解码为文本",
     )
 }
 
@@ -360,16 +370,103 @@ fn opened_path(_file: &File) -> io::Result<PathBuf> {
     ))
 }
 
+fn read_block(
+    reader: &mut impl Read,
+    buffer: &mut [u8],
+    cancel: &CancellationToken,
+    deadline: Instant,
+) -> Result<usize, ApiError> {
+    loop {
+        if cancel.is_cancelled() || Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        match reader.read(buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => return result.map_err(|_| unreadable()),
+        }
+    }
+}
+
+fn detect_encoding(
+    reader: &mut impl Read,
+    input: &mut [u8],
+    decoded: &mut [u8],
+    cancel: &CancellationToken,
+    deadline: Instant,
+) -> Result<(&'static Encoding, usize), ApiError> {
+    let mut length = 0;
+    while length < DECLARATION_BYTES {
+        let count = read_block(
+            reader,
+            &mut input[length..DECLARATION_BYTES],
+            cancel,
+            deadline,
+        )?;
+        if count == 0 {
+            break;
+        }
+        length += count;
+    }
+    let sample = &input[..length];
+    let signatures: &[&[u8]] = &[b"\x7fELF", b"\x89PNG\r\n\x1a\n", b"%PDF-", b"PK\x03\x04"];
+    if signatures.iter().any(|magic| sample.starts_with(magic)) {
+        return Err(unreadable());
+    }
+    if let Some(encoding) = Encoding::for_bom(sample) {
+        return Ok(encoding);
+    }
+    if let Some(label) = DECLARATION.captures(&String::from_utf8_lossy(sample)) {
+        let encoding =
+            Encoding::for_label_no_replacement(label[1].as_bytes()).ok_or_else(unreadable)?;
+        return Ok((encoding, 0));
+    }
+
+    // The index prefers UTF-8 only if the entire file is valid. An ASCII
+    // first block can precede legacy text, so feed both checks incrementally.
+    let mut utf8 = UTF_8.new_decoder_without_bom_handling();
+    let mut valid_utf8 = true;
+    let mut detector = EncodingDetector::new(Iso2022JpDetection::Allow);
+    loop {
+        let last = length == 0;
+        let bytes = &input[..length];
+        if bytes.contains(&0) {
+            return Err(unreadable());
+        }
+        if valid_utf8 {
+            let (result, _, _) = utf8.decode_to_utf8_without_replacement(bytes, decoded, last);
+            valid_utf8 = result == DecoderResult::InputEmpty;
+        }
+        detector.feed(bytes, last);
+        if last {
+            break;
+        }
+        length = read_block(reader, input, cancel, deadline)?;
+    }
+    let encoding = if valid_utf8 {
+        UTF_8
+    } else {
+        detector.guess(None, Utf8Detection::Deny)
+    };
+    Ok((encoding, 0))
+}
+
 fn read_lines(
-    mut reader: impl Read,
+    mut reader: impl Read + Seek,
     page: &mut FilePage,
     max_lines: usize,
     cancel: &CancellationToken,
     deadline: Instant,
 ) -> Result<(), ApiError> {
-    let mut buffer = [0; 32 * 1024];
-    let mut carry = 0;
-    let mut first_chunk = true;
+    let mut buffer = [0; CHUNK_BYTES];
+    // The supported decoders need at most four UTF-8 bytes per input byte,
+    // with extra room to flush the prior block's pending sequence.
+    let mut decoded = [0; CHUNK_BYTES * 4 + 16];
+    let (encoding, bom) =
+        detect_encoding(&mut reader, &mut buffer, &mut decoded, cancel, deadline)?;
+    reader
+        .seek(SeekFrom::Start(bom as u64))
+        .map_err(|_| unreadable())?;
+    let mut decoder = encoding.new_decoder_without_bom_handling();
     let mut in_line = false;
     let mut line = String::new();
     let mut line_bytes = 3; // JSON quotes and possible array separator.
@@ -377,34 +474,15 @@ fn read_lines(
     let mut too_long = false;
 
     loop {
-        if cancel.is_cancelled() || Instant::now() >= deadline {
-            return Err(timed_out());
+        let read = read_block(&mut reader, &mut buffer, cancel, deadline)?;
+        let last = read == 0;
+        let (result, _, written) =
+            decoder.decode_to_utf8_without_replacement(&buffer[..read], &mut decoded, last);
+        if result != DecoderResult::InputEmpty {
+            return Err(unreadable());
         }
-        let read = match reader.read(&mut buffer[carry..]) {
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-            result => result.map_err(|_| unreadable())?,
-        };
-        if read == 0 {
-            if carry != 0 {
-                return Err(unreadable());
-            }
-            break;
-        }
-        let size = read + carry;
-        let valid = match std::str::from_utf8(&buffer[..size]) {
-            Ok(_) => size,
-            Err(error) if error.error_len().is_none() => error.valid_up_to(),
-            Err(_) => return Err(unreadable()),
-        };
-        let mut text = std::str::from_utf8(&buffer[..valid]).map_err(|_| unreadable())?;
-        if first_chunk && !text.is_empty() {
-            text = text.strip_prefix('\u{feff}').unwrap_or(text);
-            first_chunk = false;
-        }
-        if text
-            .bytes()
-            .any(|byte| matches!(byte, 0..=8 | 11..=12 | 14..=31 | 127))
-        {
+        let text = std::str::from_utf8(&decoded[..written]).map_err(|_| unreadable())?;
+        if text.contains('\0') {
             return Err(unreadable());
         }
         for part in text.split_inclusive('\n') {
@@ -421,9 +499,10 @@ fn read_lines(
                 // The encoded budget keeps JSON well below the proxy's limit,
                 // including text with many tabs, quotes, or backslashes.
                 for character in content.chars() {
-                    let bytes = match character {
-                        '\t' | '\r' | '"' | '\\' => 2,
-                        _ => character.len_utf8(),
+                    let (character, bytes) = match character {
+                        '\t' | '\r' | '"' | '\\' => (character, 2),
+                        character if character.is_control() => ('\u{fffd}', 3),
+                        character => (character, character.len_utf8()),
                     };
                     if line_bytes + bytes > remaining {
                         too_long = true;
@@ -450,8 +529,9 @@ fn read_lines(
                 in_line = false;
             }
         }
-        buffer.copy_within(valid..size, 0);
-        carry = size - valid;
+        if last {
+            break;
+        }
     }
     if in_line {
         if page.total_lines >= page.start_line - 1

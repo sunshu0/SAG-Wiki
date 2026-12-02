@@ -200,11 +200,19 @@ async fn file_rejects_bad_auth_parameters_and_non_text() {
         json!({"path":"x".repeat(4097)}),
         json!({}),
     ] {
-        assert_eq!(f.request(&f.key, body.clone()).await.status(), 400, "{body}");
+        assert_eq!(
+            f.request(&f.key, body.clone()).await.status(),
+            400,
+            "{body}"
+        );
     }
     for content in [
-        b"apparently text\n\xff".as_slice(),
+        b"# coding: utf-8\n\xff".as_slice(),
         b"header\nbody\0".as_slice(),
+        b"\x7fELF executable".as_slice(),
+        b"\x89PNG\r\n\x1a\nimage".as_slice(),
+        b"%PDF-1.7\nraw PDF".as_slice(),
+        b"PK\x03\x04raw archive".as_slice(),
     ] {
         fs::write(&path, content).unwrap();
         assert_eq!(
@@ -213,6 +221,50 @@ async fn file_rejects_bad_auth_parameters_and_non_text() {
                 .status(),
             422
         );
+    }
+    f.service.finish().await.unwrap();
+}
+
+#[tokio::test]
+async fn file_reads_indexed_legacy_encodings_and_text_controls() {
+    let f = Fixture::new().await;
+    let gbk = "这份文档介绍软件开发过程中常见的问题和解决办法。\n第二行：读取简体中文原文。";
+    let big5 = "# coding: big5\n繁體中文文件的第二行";
+    let utf16 = "UTF-16 正文\r\n第二行有一个表情 😀\r\n最后一行";
+    let controls = "第一页\u{c}第二页\n第三页\u{b}\u{1b}\t保留行号";
+    let mut utf16_le = vec![0xff, 0xfe];
+    utf16_le.extend(utf16.encode_utf16().flat_map(u16::to_le_bytes));
+    let mut utf16_be = vec![0xfe, 0xff];
+    utf16_be.extend(utf16.encode_utf16().flat_map(u16::to_be_bytes));
+    let samples = [
+        ("gbk.txt", encoding_rs::GBK.encode(gbk).0.into_owned(), gbk),
+        (
+            "big5.txt",
+            encoding_rs::BIG5.encode(big5).0.into_owned(),
+            big5,
+        ),
+        ("utf16-le.txt", utf16_le, utf16),
+        ("utf16-be.txt", utf16_be, utf16),
+        ("controls.txt", controls.as_bytes().to_vec(), controls),
+    ];
+    for (name, bytes, _) in &samples {
+        fs::write(f.a.join(name), bytes).unwrap();
+    }
+    f.service.store.scan(f.a.to_str().unwrap(), |_| {}).unwrap();
+    for (name, bytes, expected) in samples {
+        // Check the line coordinates against the index's own decoded text.
+        let indexed = crate::document_text::decode(&bytes).unwrap().body;
+        assert_eq!(indexed, expected, "{name}");
+        let readable = indexed.replace(['\u{c}', '\u{b}', '\u{1b}'], "\u{fffd}");
+        let lines: Vec<_> = readable.lines().collect();
+        let path = f.a.join(name);
+        let page = f.read(json!({"path":path})).await;
+        assert_eq!(page["lines"], json!(lines), "{name}");
+        let page = f
+            .read(json!({"path":path,"start_line":2,"max_lines":1}))
+            .await;
+        assert_eq!(page["lines"], json!([lines[1]]), "{name}");
+        assert_eq!(page["total_lines"], lines.len(), "{name}");
     }
     f.service.finish().await.unwrap();
 }
@@ -268,7 +320,7 @@ fn page(input: &str, start_line: usize, max_lines: usize) -> FilePage {
         lines: vec![],
     };
     read_lines(
-        input.as_bytes(),
+        io::Cursor::new(input.as_bytes()),
         &mut page,
         max_lines,
         &CancellationToken::new(),
