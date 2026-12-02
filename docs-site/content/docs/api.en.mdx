@@ -103,6 +103,12 @@ curl http://127.0.0.1:24681/v1/search \
 
 No matches returns `200` with an empty array. Already indexed content can be searched while indexing continues, with no indexing-in-progress marker in search responses. The endpoint returns up to `limit` source passages. For deep search, the per-round candidate setting also caps the number of candidates used to assemble the response. The endpoint provides no pagination, generated answers or summaries.
 
+## Image reading in Q&A
+
+`POST /v1/ask` skips external MCP by default. To enable image reading, bind the `qbkb-vision` stdio server and enable its `read_image` tool in the answer model profile, then set `SAG_API_MCP_TOOLS=qbkb-vision:read_image` in the SAG process environment. The comma-separated allowlist matches server IDs or names. HTTP Q&A declines tools that require confirmation.
+
+For each request, SAG passes the real directories or files permitted by the key and request `scope`. Scoped requests use a stdio server for image reading. The event stream includes the tool name, a sanitized summary, completion status and elapsed time when available. It sends a heartbeat after 15 seconds of inactivity. For long answers, set `SAG_ASK_TIMEOUT_SECS=420` in the SAG process environment and leave transfer time in the proxy and client deadlines.
+
 ## Folders
 
 <ApiEndpoint method="GET" path="/v1/folders" />

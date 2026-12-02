@@ -201,6 +201,12 @@ async fn streaming_tool_events_carry_safe_summary_and_finished_elapsed() {
                 let search = json!({"query":r"电力行业 清洁能源转型 D:\pf-handoff\sag-data\x.md"}).to_string();
                 events.send(tool_progress("s", "search", &search, false, None));
                 events.send(tool_progress("s", "search", &search, true, Some(2400)));
+                let image = json!({"article":r"研究笔记 C:\private\article.md","figure":3}).to_string();
+                for (finished, elapsed) in [(false, None), (true, Some(180001))] {
+                    let mut update = tool_progress("v", "read_image", &image, finished, elapsed);
+                    update.tool.as_mut().unwrap().call.server_name = Some("qbkb-vision".into());
+                    events.send(update);
+                }
                 let math = json!({"expression":"1+1"}).to_string();
                 // Elapsed time is only reported on the finished event.
                 events.send(tool_progress("m", "calculate", &math, false, Some(9)));
@@ -215,7 +221,7 @@ async fn streaming_tool_events_carry_safe_summary_and_finished_elapsed() {
         .filter(|(name, _)| name == "tool")
         .map(|(_, value)| value)
         .collect();
-    assert_eq!(tools.len(), 6);
+    assert_eq!(tools.len(), 8);
     assert_eq!(tools[0], &json!({"id":"l","name":"list","finished":false,"summary":"marker-full"}));
     assert_eq!(
         tools[1],
@@ -224,8 +230,10 @@ async fn streaming_tool_events_carry_safe_summary_and_finished_elapsed() {
     assert_eq!(tools[2]["summary"], "电力行业 清洁能源转型");
     assert!(tools[2].get("elapsed_ms").is_none());
     assert_eq!(tools[3]["elapsed_ms"], 2400);
-    assert_eq!(tools[4], &json!({"id":"m","name":"calculate","finished":false}));
-    assert_eq!(tools[5], &json!({"id":"m","name":"calculate","finished":true}));
+    assert_eq!(tools[4], &json!({"id":"v","name":"read_image","finished":false,"summary":"《研究笔记》Figure 3"}));
+    assert_eq!(tools[5], &json!({"id":"v","name":"read_image","finished":true,"summary":"《研究笔记》Figure 3","elapsed_ms":180001}));
+    assert_eq!(tools[6], &json!({"id":"m","name":"calculate","finished":false}));
+    assert_eq!(tools[7], &json!({"id":"m","name":"calculate","finished":true}));
     for tool in &tools {
         let text = tool.to_string();
         assert!(tool.get("result").is_none() && tool.get("error").is_none());

@@ -111,6 +111,117 @@ async fn report_tools(answer: TcpListener, calls: Vec<Value>) -> (Value, Vec<Str
 }
 
 #[tokio::test]
+async fn api_vision_scope_exports_canonical_directories_and_files() {
+    use super::ask::ToolScope;
+
+    fn path(path: &Path) -> String {
+        let value = path.canonicalize().unwrap().to_str().unwrap().to_owned();
+        value.strip_prefix(r"\\?\").unwrap_or(&value).into()
+    }
+
+    let f = Fixture::new().await;
+    let store = &f.service.store;
+    let grant = KeyScope::create(
+        store,
+        sag_protocol::ApiScope::Folders { paths: vec![f.a.to_str().unwrap().into()] },
+    ).unwrap();
+    let scope = |access, requested: Vec<String>| {
+        ToolScope::new(access, store, &requested).unwrap().vision_paths(store).unwrap()
+    };
+    assert_eq!(scope(KeyScope::All, vec![]), None);
+    assert_eq!(scope(grant.clone(), vec![]), Some(vec![path(&f.a)]));
+    assert_eq!(
+        scope(grant.clone(), vec![path(&f.a.join("sub")), path(&f.a.join("sub/two.md"))]),
+        Some(vec![path(&f.a.join("sub"))]),
+    );
+    assert_eq!(
+        scope(grant.clone(), vec![path(&f.a.join("sub/two.md"))]),
+        Some(vec![path(&f.a.join("sub/two.md"))]),
+    );
+    let empty = f.a.join("no-indexed-files");
+    std::fs::create_dir(&empty).unwrap();
+    assert_eq!(scope(grant, vec![path(&empty)]), Some(vec![]));
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn api_vision_allowlist_filters_tools_and_preserves_approval() {
+    const ALLOWLIST: &str = " broken, :read_image, fake-vision:, Fake Vision: read_image , fake-vision:read_image ";
+    const TEST: &str = "http_api::tests::ask_tests::api_vision_allowlist_filters_tools_and_preserves_approval";
+    // Limit the process environment change to this test, even with parallel cargo tests.
+    if std::env::var("SAG_API_MCP_TOOLS").as_deref() != Ok(ALLOWLIST) {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", TEST, "--nocapture"])
+            .env("SAG_API_MCP_TOOLS", ALLOWLIST)
+            .output().unwrap();
+        let output = String::from_utf8_lossy(&result.stdout);
+        assert!(result.status.success() && output.contains("1 passed"), "{output}");
+        return;
+    }
+
+    let f = Fixture::new().await;
+    let key = scoped_key(&f, json!([f.a])).await;
+    let key = key["key"].as_str().unwrap();
+    for (require_confirmation, selected, vision_visible) in [
+        (false, vec!["read_image", "echo"], true),
+        (true, vec!["read_image", "echo"], true),
+        (false, vec!["echo"], false),
+    ] {
+        let answer = prepare_answer(&f, false).await;
+        let mut settings = f.service.store.settings().unwrap();
+        let mut server = crate::mcp::tests::local_server();
+        server.id = "fake-vision".into();
+        server.name = "Fake Vision".into();
+        server.require_confirmation = require_confirmation;
+        server.args.push("--vision".into());
+        let profile = settings.model_profiles.entry(settings.answer.model.clone()).or_default();
+        profile.mcp_servers = vec![server.id.clone()];
+        profile.mcp_tools.insert(
+            server.id.clone(), selected.into_iter().map(str::to_owned).collect(),
+        );
+        let mut credentials = crate::types::McpCredentials::default();
+        credentials.env.insert("QBKB_VISION_ALLOWED_DIRS".into(), "[\"wrong\"]".into());
+        crate::models::save_mcp_credentials(&f.service.data_dir, &server.id, &credentials).unwrap();
+        settings.mcp_servers = vec![server];
+        f.service.store.save_settings(&settings).unwrap();
+
+        let runner = tokio::spawn(async move {
+            let (stream, first) = next_request(&answer).await;
+            let external: Vec<_> = first["tools"].as_array().unwrap().iter()
+                .filter_map(|tool| tool["function"]["name"].as_str())
+                .filter(|name| name.starts_with("mcp_")).collect();
+            if !vision_visible {
+                assert!(external.is_empty());
+                send_delta(stream, json!({"content":"ok"})).await;
+                return None;
+            }
+            assert_eq!(external, ["mcp_0_2"]);
+            send_delta(stream, json!({"tool_calls":[call_tool(
+                0, external[0], json!({"article":"测试文章","figure":3}),
+            )]})).await;
+            let (stream, next) = next_request(&answer).await;
+            let reply = next["messages"].as_array().unwrap().iter()
+                .find(|message| message["role"] == "tool").unwrap()["content"]
+                .as_str().unwrap().to_owned();
+            send_delta(stream, json!({"content":"ok"})).await;
+            Some(reply)
+        });
+        let response = ask(&f.url, key, json!({"question":"读图","scope":[f.a.join("sub")]})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        if let Some(reply) = runner.await.unwrap() {
+            assert!(!reply.contains("wrong"));
+            if require_confirmation {
+                assert!(reply.contains("用户拒绝"));
+            } else {
+                assert!(reply.contains("sub"));
+                assert!(!reply.contains("unrestricted"));
+            }
+        }
+    }
+    f.finish().await;
+}
+
+#[tokio::test]
 async fn native_ask_auth_citations_history_and_exact_scope_for_all_knowledge_tools() {
     let f = Fixture::new().await;
     assert_eq!(

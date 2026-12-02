@@ -101,7 +101,9 @@ const MAX_NAME_CHARS: usize = 120;
 /// host path prefix, file contents, results or errors; unknown tools get none.
 pub(crate) fn tool_summary(call: &ToolCallRecord) -> Option<String> {
     // Calls without a server are the legacy built-in search with a plain query.
-    let kind = if call.server_name.is_none() {
+    let kind = if call.tool_name.as_deref() == Some("read_image") {
+        "read_image"
+    } else if call.server_name.is_none() {
         "search"
     } else if call.server_name.as_deref() == Some("SAG") {
         call.tool_name.as_deref().unwrap_or_default()
@@ -123,6 +125,30 @@ pub(crate) fn tool_summary(call: &ToolCallRecord) -> Option<String> {
                 .unwrap_or_else(|| "文件夹".into()),
         ),
         "read" => field("path").and_then(|path| safe_name(&path)),
+        "read_image" => {
+            let article = field("article")
+                .map(|article| clip(&strip_paths(&article), MAX_NAME_CHARS))
+                .filter(|article| !article.is_empty())
+                .map(|article| format!("《{article}》"))
+                .unwrap_or_default();
+            let figure = arguments.as_ref().and_then(|args| args.get("figure"));
+            let figure = figure
+                .and_then(|value| {
+                    value.as_i64().map(|number| number.to_string())
+                        .or_else(|| value.as_u64().map(|number| number.to_string()))
+                        .or_else(|| value.as_str().map(strip_paths))
+                })
+                .filter(|figure| !figure.is_empty())
+                .map(|figure| {
+                    if figure.to_ascii_lowercase().starts_with("figure ") {
+                        figure
+                    } else {
+                        format!("Figure {figure}")
+                    }
+                })
+                .unwrap_or_default();
+            Some(clip(&format!("{article}{figure}"), MAX_SUMMARY_CHARS))
+        }
         "search" | "grep" => {
             let query = match &arguments {
                 Some(Value::Object(_)) => field("query").or_else(|| field("pattern")),
@@ -384,6 +410,51 @@ impl ToolScope {
             access,
             exact: Some(Arc::new(exact)),
         })
+    }
+
+    /// Real file or directory paths safe to delegate to the per-request vision process.
+    pub(crate) fn vision_paths(&self, store: &Store) -> Result<Option<Vec<String>>> {
+        let Some(exact) = &self.exact else {
+            return Ok(None);
+        };
+        self.validate_call(exact, store)?;
+        if exact.files.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        let mut paths = if exact.selection.is_empty() {
+            exact.roots.iter().map(|root| store.authorize(root)).collect::<Result<Vec<_>>>()?
+        } else {
+            exact.selection.iter().map(|item| match item {
+                Selection::Directory { canonical, .. } => Ok(canonical.clone()),
+                Selection::File(path) => {
+                    let indexed = exact.display.get(path).unwrap_or(path);
+                    self.check_member(exact, store, indexed)?;
+                    store.authorize(path)
+                }
+            }).collect::<Result<Vec<_>>>()?
+        };
+        paths.sort();
+        let mut minimal = Vec::new();
+        for path in paths {
+            if !minimal.iter().any(|parent| path.starts_with(parent)) {
+                minimal.push(path);
+            }
+        }
+        let mut paths = Vec::new();
+        for path in minimal {
+            let path = crate::store::path_text(&path)?;
+            let path = if cfg!(windows) {
+                if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+                    format!(r"\\{unc}")
+                } else {
+                    path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
+                }
+            } else {
+                path
+            };
+            paths.push(path);
+        }
+        Ok(Some(paths))
     }
 
     // None means an unrestricted Key. An empty exact set grants no documents.
@@ -734,9 +805,12 @@ impl AskRequest {
 }
 
 fn timeout() -> Duration {
+    parse_timeout(std::env::var("SAG_ASK_TIMEOUT_SECS").ok().as_deref())
+}
+
+fn parse_timeout(configured: Option<&str>) -> Duration {
     Duration::from_secs(
-        std::env::var("SAG_ASK_TIMEOUT_SECS")
-            .ok()
+        configured
             .and_then(|value| value.parse::<u64>().ok())
             .filter(|seconds| (1..=3600).contains(seconds))
             .unwrap_or(120),
@@ -1485,6 +1559,29 @@ mod tests {
         assert_eq!(long.chars().count(), MAX_SUMMARY_CHARS);
         assert!(long.ends_with('…'));
         assert_eq!(summary(Some("search"), json!({"query":"   "})), None);
+    }
+
+    #[test]
+    fn read_image_summary_hides_paths_and_uses_figure_number() {
+        let vision = |arguments: Value| {
+            let mut record = call(Some("read_image"), &arguments.to_string());
+            record.server_name = Some("qbkb-vision".into());
+            tool_summary(&record)
+        };
+        assert_eq!(vision(json!({"article":"研究笔记","figure":3})).as_deref(), Some("《研究笔记》Figure 3"));
+        assert_eq!(vision(json!({"article":"研究笔记","figure":"Figure 3"})).as_deref(), Some("《研究笔记》Figure 3"));
+        assert_eq!(vision(json!({"article":"研究笔记 D:/private title.md","figure":"/secret/3.jpg"})).as_deref(), Some("《研究笔记》"));
+        assert_eq!(vision(json!({"article":r"C:\private title.md","figure":3})).as_deref(), Some("Figure 3"));
+        assert_eq!(vision(json!({"article":"/secret/article.md","figure":"%2Fsecret"})), None);
+        assert!(vision(json!({"article":"名".repeat(220),"figure":"图".repeat(220)})).unwrap().chars().count() <= MAX_SUMMARY_CHARS);
+    }
+
+    #[test]
+    fn ask_timeout_accepts_420_secs_and_falls_back_on_invalid_values() {
+        assert_eq!(parse_timeout(Some("420")), Duration::from_secs(420));
+        for configured in [None, Some(""), Some("abc"), Some("0"), Some("3601")] {
+            assert_eq!(parse_timeout(configured), Duration::from_secs(120));
+        }
     }
 
     #[test]
