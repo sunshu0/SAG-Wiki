@@ -16,6 +16,26 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 
+const VISION_ALLOWED_DIRS: &str = "QBKB_VISION_ALLOWED_DIRS";
+
+pub(crate) struct ApiVisionScope(pub(crate) Option<String>);
+
+fn child_env(
+    command: &mut tokio::process::Command,
+    credentials: &McpCredentials,
+    vision_scope: Option<&ApiVisionScope>,
+) {
+    command.envs(credentials.env.iter().filter(|(name, _)| {
+        vision_scope.is_none() || !name.eq_ignore_ascii_case(VISION_ALLOWED_DIRS)
+    }));
+    if let Some(scope) = vision_scope {
+        match &scope.0 {
+            Some(paths) => { command.env(VISION_ALLOWED_DIRS, paths); }
+            None => { command.env_remove(VISION_ALLOWED_DIRS); }
+        }
+    }
+}
+
 type Client = RunningService<RoleClient, ()>;
 #[derive(Clone)]
 pub struct ExternalTool {
@@ -31,6 +51,7 @@ pub struct McpSession {
     routes: HashMap<String, ExternalTool>,
     timeout: u64,
     builtin: Option<RunningService<RoleServer, SagTools>>,
+    api: bool,
 }
 pub fn validate(server: &McpServer) -> Result<()> {
     if server.id.is_empty() || server.name.trim().is_empty() {
@@ -59,12 +80,18 @@ async fn connect(
     proxy: &ModelProxy,
     timeout: u64,
     cancel: &CancellationToken,
+    vision_scope: Option<&ApiVisionScope>,
 ) -> Result<Client> {
     validate(server)?;
     let future = async {
         if server.transport == "stdio" {
             let mut command = tokio::process::Command::new(&server.command);
             command.args(&server.args);
+            #[cfg(windows)]
+            {
+                const CREATE_NO_WINDOW: u32 = 0x08000000;
+                command.creation_flags(CREATE_NO_WINDOW);
+            }
             // A child server only learns the proxy from its environment. A server whose own
             // variables name a proxy keeps them untouched, including a direct-mode NO_PROXY.
             let proxy_var = |name: &str| matches!(name.to_ascii_uppercase().as_str(), "HTTP_PROXY" | "HTTPS_PROXY" | "ALL_PROXY" | "NO_PROXY");
@@ -72,7 +99,7 @@ async fn connect(
                 sag_client::network_proxy::configure_child_proxy_env(command.as_std_mut(), proxy)
                     .context("无法为 MCP 服务应用代理设置")?;
             }
-            command.envs(&secrets.env);
+            child_env(&mut command, secrets, vision_scope);
             Ok(().serve(TokioChildProcess::new(command)?).await?)
         } else {
             let mut config = StreamableHttpClientTransportConfig::with_uri(server.url.clone());
@@ -105,15 +132,16 @@ impl McpSession {
         selections: &BTreeMap<String, Vec<String>>,
     ) -> Result<Self> {
         let direct = ModelProxy { mode: crate::types::ProxyMode::None, ..Default::default() };
-        Self::open_with_proxy(servers, http, &direct, timeout, cancel, selections).await
+        Self::open_with_proxy(servers, http, &direct, timeout, cancel, selections, None).await
     }
-    pub async fn open_with_proxy(
+    pub(crate) async fn open_with_proxy(
         servers: Vec<(McpServer, McpCredentials)>,
         http: &reqwest::Client,
         proxy: &ModelProxy,
         timeout: u64,
         cancel: &CancellationToken,
         selections: &BTreeMap<String, Vec<String>>,
+        vision_scope: Option<&ApiVisionScope>,
     ) -> Result<Self> {
         let mut session = Self {
             clients: vec![],
@@ -121,13 +149,14 @@ impl McpSession {
             routes: HashMap::new(),
             timeout,
             builtin: None,
+            api: vision_scope.is_some(),
         };
         for (server, secrets) in servers {
             let allowed = selections.get(&server.id);
             if allowed.is_some_and(Vec::is_empty) {
                 continue;
             }
-            let client = connect(&server, &secrets, http, proxy, timeout, cancel)
+            let client = connect(&server, &secrets, http, proxy, timeout, cancel, vision_scope)
                 .await
                 .with_context(|| format!("无法连接 MCP 服务 {}", server.name))?;
             let tools = tokio::select! {
@@ -189,9 +218,19 @@ impl McpSession {
             .context("MCP 工具参数必须是 JSON 对象")?
             .clone();
         let request = CallToolRequestParams::new(tool.name.clone()).with_arguments(arguments);
+        let call = self.clients[tool.client_index].call_tool(request);
         let result = tokio::select! {
             _=cancel.cancelled()=>bail!("已停止"),
-            result=tokio::time::timeout(Duration::from_secs(self.timeout),self.clients[tool.client_index].call_tool(request))=>result.context("MCP 工具调用超时")??,
+            result=async {
+                // An API vision call can use two 180-second attempts. Its
+                // request deadline cancels the operation independently of model timeouts.
+                if self.api && !tool.builtin && tool.name == "read_image" {
+                    Ok::<_, anyhow::Error>(call.await?)
+                } else {
+                    Ok(tokio::time::timeout(Duration::from_secs(self.timeout), call)
+                        .await.context("MCP 工具调用超时")??)
+                }
+            }=>result?,
         };
         Ok(serde_json::to_value(result)?)
     }
@@ -203,7 +242,7 @@ pub async fn test(
     proxy: &ModelProxy,
     timeout: u64,
 ) -> Result<Vec<McpToolInfo>> {
-    let client = connect(server, secrets, http, proxy, timeout, &CancellationToken::new()).await?;
+    let client = connect(server, secrets, http, proxy, timeout, &CancellationToken::new(), None).await?;
     let tools = tokio::time::timeout(Duration::from_secs(timeout), client.list_all_tools())
         .await
         .context("获取 MCP 工具列表超时")??;
@@ -235,6 +274,72 @@ pub(crate) mod tests {
             ..Default::default()
         }
     }
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn stdio_mcp_runs_without_a_visible_console_window() {
+        let mut server = local_server();
+        server.args.splice(
+            ..0,
+            [
+                "-c".into(),
+                r#"
+import ctypes
+from ctypes import wintypes
+import runpy
+import sys
+
+get_console_window = ctypes.windll.kernel32.GetConsoleWindow
+get_console_window.restype = wintypes.HWND
+window = get_console_window()
+if window and ctypes.windll.user32.IsWindowVisible(wintypes.HWND(window)):
+    sys.exit("stdio MCP child has a visible console window")
+runpy.run_path(sys.argv[1], run_name="__main__")
+"#
+                .into(),
+            ],
+        );
+        let token = CancellationToken::new();
+        let session = McpSession::open(
+            vec![(server, McpCredentials::default())],
+            &reqwest::Client::new(),
+            5,
+            &token,
+            &Default::default(),
+        )
+        .await
+        .unwrap();
+        let result = session
+            .call("mcp_0_0", json!({"text": "hello"}), &token)
+            .await
+            .unwrap();
+        assert_eq!(result["content"][0]["text"], "hello");
+    }
+    #[test]
+    fn request_scope_replaces_credential_value_and_preserves_empty_json() {
+        let mut credentials = McpCredentials::default();
+        credentials.env.insert(VISION_ALLOWED_DIRS.into(), "configured".into());
+        credentials.env.insert(VISION_ALLOWED_DIRS.to_ascii_lowercase(), "case variant".into());
+        for (scope, expected) in [
+            (None, Some("configured")),
+            (Some(ApiVisionScope(None)), None),
+            (Some(ApiVisionScope(Some("[]".into()))), Some("[]")),
+        ] {
+            let mut command = tokio::process::Command::new("mock");
+            // Windows treats env keys case-insensitively. Desktop still honors its credentials.
+            if scope.is_none() {
+                credentials.env.remove(&VISION_ALLOWED_DIRS.to_ascii_lowercase());
+            } else {
+                credentials.env.insert(VISION_ALLOWED_DIRS.to_ascii_lowercase(), "case variant".into());
+            }
+            child_env(&mut command, &credentials, scope.as_ref());
+            let entries: Vec<_> = command.as_std().get_envs()
+                .filter(|(key, _)| key.to_string_lossy().eq_ignore_ascii_case(VISION_ALLOWED_DIRS))
+                .map(|(_, value)| value.and_then(|value| value.to_str()))
+                .collect();
+            assert_eq!(entries, [expected]);
+        }
+    }
+
     #[tokio::test]
     async fn stdio_discovery_arguments_credentials_and_error_results() {
         let mut credentials = McpCredentials::default();

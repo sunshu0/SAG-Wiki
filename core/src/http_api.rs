@@ -32,6 +32,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 mod access;
+pub(crate) mod ask;
 use access::KeyScope;
 mod mcp;
 mod web;
@@ -94,6 +95,7 @@ pub struct ApiService {
     running: Mutex<Option<Running>>,
     last_error: Mutex<Option<String>>,
     gate: tokio::sync::Mutex<()>,
+    ask_slots: Arc<Semaphore>,
 }
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().context("缺少配置目录")?)?;
@@ -198,6 +200,7 @@ impl ApiService {
             running: Mutex::new(None),
             last_error: Mutex::new(None),
             gate: tokio::sync::Mutex::new(()),
+            ask_slots: Arc::new(Semaphore::new(ask::concurrency_limit())),
         }))
     }
     fn save(&self, config: Config) -> Result<()> {
@@ -640,7 +643,13 @@ async fn handle_http(
     let cancel = CancellationToken::new();
     let _guard = cancel.clone().drop_guard();
     let operation = async {
-        if is_mcp {
+        if request.uri().path() == "/v1/ask" && request.method() == hyper::Method::POST {
+            ask::handle_post(request, service, access, cancel.clone(), started, &id,
+                ask::StreamTokens {
+                    key: key.clone(), api_enabled: api_enabled.clone(),
+                    stop: stop.clone(), disconnected: disconnected.clone(),
+                }).await
+        } else if is_mcp {
             request.headers_mut().remove(hyper::header::AUTHORIZATION);
             mcp::handle(request, service, access, cancel.clone(), started, &id, local).await
         } else {
@@ -690,6 +699,8 @@ async fn dispatch(
     let path = request.uri().path();
     let expected = match path {
         "/v1/search" => hyper::Method::POST,
+        "/v1/ask" if request.method() == hyper::Method::GET => hyper::Method::GET,
+        "/v1/ask" => hyper::Method::POST,
         "/v1/folders" | "/v1/status" => hyper::Method::GET,
         _ => {
             return Err(ApiError::new(
@@ -707,13 +718,14 @@ async fn dispatch(
         ));
     }
     match path {
+        "/v1/ask" => ask::handle(request, service, access).await,
         "/v1/status" => {
             let c = service.api.config.lock().unwrap().clone();
             let store = service.store.clone();
             let roots = tokio::task::spawn_blocking(move || access.status_roots(&store))
                 .await.map_err(ApiError::internal)??;
             Ok(
-                json!({"version":sag_protocol::BUILD_VERSION,"api":{"enabled":c.enabled,"running":true},"decision_configured":service.cli.status().map_err(ApiError::internal)?.jev_configured,"roots":roots}),
+                json!({"version":sag_protocol::BUILD_VERSION,"sag_version":sag_protocol::BUILD_VERSION,"api":{"enabled":c.enabled,"running":true},"decision_configured":service.cli.status().map_err(ApiError::internal)?.jev_configured,"roots":roots}),
             )
         }
         "/v1/folders" => {
@@ -964,6 +976,7 @@ async fn search(
         .map_err(ApiError::internal)?
     } else {
         let tools = SagTools {
+            api_scope: None,
             store: service.store.clone(),
             http: service.model_http(),
             data_dir: service.data_dir.clone(),

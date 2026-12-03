@@ -17,6 +17,12 @@ for line in sys.stdin:
         result = {'protocolVersion': request['params']['protocolVersion'], 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'test-mcp', 'version': '1'}}
     elif method == 'tools/list':
         result = {'tools': [{'name': name, 'description': 'Return the provided text', 'inputSchema': {'type': 'object', 'properties': {'text': {'type': 'string'}, 'delay': {'type': 'number'}, 'fail': {'type': 'boolean'}}, 'required': ['text']}} for name in ['echo', 'reverse']]}
+        if '--vision' in sys.argv:
+            result['tools'].append({'name': 'read_image', 'description': 'Return the mock scope',
+                                    'inputSchema': {'type': 'object'}})
+    elif method == 'tools/call' and request['params']['name'] == 'read_image':
+        result = {'content': [{'type': 'text', 'text': os.getenv('QBKB_VISION_ALLOWED_DIRS', 'unrestricted')}],
+                  'isError': False}
     elif method == 'tools/call':
         params = request['params']
         arguments = params['arguments']
