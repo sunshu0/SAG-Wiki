@@ -34,6 +34,7 @@ use tokio_util::sync::CancellationToken;
 mod access;
 pub(crate) mod ask;
 use access::KeyScope;
+mod file;
 mod mcp;
 mod web;
 
@@ -698,7 +699,7 @@ async fn dispatch(
 ) -> std::result::Result<Value, ApiError> {
     let path = request.uri().path();
     let expected = match path {
-        "/v1/search" => hyper::Method::POST,
+        "/v1/search" | "/v1/file" => hyper::Method::POST,
         "/v1/ask" if request.method() == hyper::Method::GET => hyper::Method::GET,
         "/v1/ask" => hyper::Method::POST,
         "/v1/folders" | "/v1/status" => hyper::Method::GET,
@@ -719,6 +720,7 @@ async fn dispatch(
     }
     match path {
         "/v1/ask" => ask::handle(request, service, access).await,
+        "/v1/file" => file::handle(request, service, access, cancel, started).await,
         "/v1/status" => {
             let c = service.api.config.lock().unwrap().clone();
             let store = service.store.clone();
