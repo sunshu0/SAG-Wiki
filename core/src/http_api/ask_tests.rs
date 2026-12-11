@@ -371,9 +371,15 @@ async fn api_vision_allowlist_filters_tools_and_preserves_approval() {
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", TEST, "--nocapture"])
             .env("SAG_API_MCP_TOOLS", ALLOWLIST)
-            .output().unwrap();
+            .output()
+            .unwrap();
         let output = String::from_utf8_lossy(&result.stdout);
-        assert!(result.status.success() && output.contains("1 passed"), "{output}");
+        assert!(
+            result.status.success() && output.contains("1 passed"),
+            "vision test child exited with {}\n{output}\n{}",
+            result.status,
+            String::from_utf8_lossy(&result.stderr),
+        );
         return;
     }
 
@@ -426,7 +432,7 @@ async fn api_vision_allowlist_filters_tools_and_preserves_approval() {
             Some(reply)
         });
         let response = ask(&f.url, key, json!({"question":"读图","mode":mode,"scope":[f.a.join("sub")]})).await;
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::OK, "mode: {mode}");
         if let Some(reply) = runner.await.unwrap() {
             assert!(!reply.contains("wrong"));
             if require_confirmation {

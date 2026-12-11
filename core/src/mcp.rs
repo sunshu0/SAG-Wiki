@@ -258,9 +258,40 @@ pub async fn test(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    pub fn python_command() -> &'static str {
-        if cfg!(windows) { "python" } else { "python3" }
+
+    #[cfg(windows)]
+    fn python_command() -> &'static str {
+        use std::{os::windows::process::CommandExt, process::Command, sync::OnceLock};
+
+        static PYTHON: OnceLock<String> = OnceLock::new();
+        PYTHON.get_or_init(|| {
+            // A Python shim earlier on PATH can exist but fail to launch.
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            std::env::split_paths(&path)
+                .map(|directory| directory.join("python.exe"))
+                .filter(|candidate| candidate.is_file())
+                .find_map(|candidate| {
+                    let executable = candidate.to_str()?;
+                    const CREATE_NO_WINDOW: u32 = 0x08000000;
+                    let version = Command::new(executable)
+                        .arg("--version")
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output()
+                        .ok()?;
+                    (version.status.success()
+                        && (version.stdout.starts_with(b"Python 3.")
+                            || version.stderr.starts_with(b"Python 3.")))
+                        .then(|| executable.to_owned())
+                })
+                .expect("MCP test fixture requires a working Python 3 executable on PATH")
+        })
     }
+
+    #[cfg(not(windows))]
+    fn python_command() -> &'static str {
+        "python3"
+    }
+
     pub fn local_server() -> McpServer {
         McpServer {
             id: "test".into(),
