@@ -1,8 +1,9 @@
 //! Public v1 contract. Existing fields and their meaning are stable; add fields only.
 use super::{access::KeyScope, ApiError, Incoming, Request, StatusCode, Store};
 use crate::{
+    models,
     service::Service,
-    types::{Candidate, Message, Progress, ToolCallRecord},
+    types::{Candidate, Message, Progress, ReasoningEffort, ToolCallRecord},
 };
 use anyhow::{anyhow, ensure, Result};
 use http_body_util::{BodyExt, Limited, StreamBody};
@@ -20,11 +21,18 @@ use std::{
 use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
 
+mod options;
+use options::{bad_option, byok_enabled, model_metadata, ProviderOverride, Redaction};
+pub(crate) use options::{AskMode, Byok};
+
 pub(crate) struct ApiExecution {
     pub(crate) history: Vec<Message>,
     pub(crate) tool_scope: ToolScope,
     /// Streaming requests receive the native query progress here; None drops it.
     pub(crate) events: Option<ProgressEvents>,
+    pub(crate) mode: Option<AskMode>,
+    pub(crate) reasoning_effort: Option<ReasoningEffort>,
+    pub(crate) byok: Option<Byok>,
 }
 
 const MAX_REASONING_BYTES: usize = 512 * 1024;
@@ -728,6 +736,10 @@ struct AskRequest {
     /// Optional: answer as server-sent events instead of one JSON body.
     #[serde(default)]
     stream: bool,
+    mode: Option<Value>,
+    model: Option<String>,
+    reasoning_effort: Option<Value>,
+    provider_override: Option<ProviderOverride>,
 }
 
 #[derive(Deserialize)]
@@ -861,7 +873,14 @@ pub(super) async fn handle(
         ));
     }
     access.validate(&service.store)?;
-    Ok(json!({"sag_version": sag_protocol::BUILD_VERSION}))
+    let settings = service.store.settings().map_err(|_| ask_failed())?;
+    Ok(json!({
+        "sag_version": sag_protocol::BUILD_VERSION,
+        "default_model": settings.answer.model,
+        "available_models": model_metadata(&settings),
+        "modes": [AskMode::Fast, AskMode::Standard, AskMode::Deep],
+        "byok_enabled": byok_enabled(),
+    }))
 }
 
 /// Cancellation sources a stream must keep watching after the response starts.
@@ -943,26 +962,47 @@ async fn prepare(
                     ApiError::bad("无法读取请求体")
                 }
             })?;
-        let input: AskRequest = serde_json::from_slice(&body.to_bytes())
+        let mut input: AskRequest = serde_json::from_slice(&body.to_bytes())
             .map_err(|_| ApiError::bad("问答请求格式不正确"))?;
         if input.scope.len() > 100 {
             return Err(ApiError::bad("scope 最多包含 100 个路径"));
         }
+        let mode = input.mode.take().map(serde_json::from_value::<AskMode>).transpose()
+            .map_err(|_| bad_option("mode 需为 fast、standard 或 deep"))?;
+        let reasoning_effort = input.reasoning_effort.take()
+            .map(serde_json::from_value::<ReasoningEffort>).transpose()
+            .map_err(|_| bad_option("reasoning_effort 不受支持"))?;
         let settings = service.store.settings().map_err(|_| ask_failed())?;
-        let model = settings.answer.model.as_str();
-        let (query, history) = input.into_query(id, model)?;
-        if model.trim().is_empty()
-            || !crate::models::has_secret(&service.data_dir, "answer").map_err(|_| ask_failed())?
-        {
-            return Err(ApiError::new(
-                StatusCode::CONFLICT,
-                "answer_not_configured",
-                "请配置 SAG 问答模型",
-            ));
+        let model = if let Some(provider) = &input.provider_override {
+            if !byok_enabled() {
+                return Err(ApiError::new(StatusCode::FORBIDDEN, "byok_disabled", "自带模型密钥已关闭"));
+            }
+            &provider.model
+        } else {
+            if let Some(model) = &input.model {
+                if model.trim().is_empty() ||
+                    (model != &settings.answer.model && !settings.model_profiles.contains_key(model))
+                {
+                    return Err(bad_option("model 未在平台问答模型中配置"));
+                }
+            }
+            input.model.as_ref().unwrap_or(&settings.answer.model)
+        }.clone();
+        let (query, history) = input.into_query(id, &model)?;
+        if input.provider_override.is_none() {
+            if model.trim().is_empty()
+                || !models::has_secret(&service.data_dir, "answer").map_err(|_| ask_failed())?
+            {
+                return Err(ApiError::new(
+                    StatusCode::CONFLICT,
+                    "answer_not_configured",
+                    "请配置 SAG 问答模型",
+                ));
+            }
         }
         if settings
             .model_profiles
-            .get(model)
+            .get(&model)
             .is_some_and(|profile| !knowledge_tools_available(profile))
         {
             return Err(knowledge_tools_not_configured());
@@ -986,6 +1026,17 @@ async fn prepare(
         })
         .await
         .map_err(|_| ask_failed())??;
+        let byok = match input.provider_override {
+            Some(provider) => Some(provider.prepare().await?),
+            None => None,
+        };
+        if let Some(effort) = reasoning_effort {
+            let mut config = byok.as_ref().map_or(settings.answer, |provider| provider.config.clone());
+            config.model.clone_from(&model);
+            if !models::supports_reasoning_effort(&config, effort) {
+                return Err(bad_option("所选模型不支持此思考强度"));
+            }
+        }
         Ok(Prepared {
             stream: input.stream,
             query,
@@ -993,8 +1044,11 @@ async fn prepare(
                 history,
                 tool_scope,
                 events: None,
+                mode,
+                reasoning_effort,
+                byok,
             },
-            model: model.to_owned(),
+            model,
             permit,
         })
     }
@@ -1063,6 +1117,9 @@ fn spawn_worker(
             "answer": message.answer, "citations": citations, "model": model,
             "elapsed_ms": started.elapsed().as_millis() as u64, "sag_version": sag_protocol::BUILD_VERSION
         });
+        if let Some(mode) = execution.mode {
+            response["mode"] = json!(mode);
+        }
         if let Some(context) = message.context {
             let mut usage = serde_json::Map::new();
             if let Some(input) = context.input_tokens {
@@ -1082,17 +1139,35 @@ fn spawn_worker(
                 response["usage"] = Value::Object(usage);
             }
         }
+        let redaction = execution.byok.as_ref().map(|byok| &byok.redaction);
+        if let Some(redaction) = redaction {
+            redaction.value(&mut response["answer"]);
+            redaction.value(&mut response["citations"]);
+            redaction.value(&mut response["model"]);
+        }
+        let excerpts: Vec<_> = message.evidence.iter().map(|item| {
+            let text = item.content.as_str();
+            redaction.map_or(std::borrow::Cow::Borrowed(text), |mask| mask.text(text))
+        }).collect();
         add_excerpts(
             &mut response,
-            message.evidence.iter().map(|item| item.content.as_str()),
+            excerpts.iter().map(|text| text.as_ref()),
             sag_protocol::MAX_RESPONSE as usize,
         )?;
         Ok(response)
     })
 }
 
+#[derive(Default)]
 struct EventConverter {
     stage: Option<(String, usize)>,
+    redaction: Option<StreamRedaction>,
+}
+
+struct StreamRedaction {
+    mask: Redaction,
+    answer: String,
+    reasoning: String,
 }
 
 impl EventConverter {
@@ -1103,8 +1178,13 @@ impl EventConverter {
             frames.push(event("stage", json!({"stage":stage.0,"count":stage.1})));
             self.stage = Some(stage);
         }
-        if let Some(delta) = progress.reasoning_delta {
-            frames.push(event("reasoning", json!({"delta":delta})));
+        if let Some(mut delta) = progress.reasoning_delta {
+            if let Some(redaction) = &mut self.redaction {
+                delta = redaction.mask.delta(&mut redaction.reasoning, &delta);
+            }
+            if !delta.is_empty() || self.redaction.is_none() {
+                frames.push(event("reasoning", json!({"delta":delta})));
+            }
         }
         // reasoning_block is a cumulative snapshot of reasoning_delta, so it is
         // deliberately ignored to avoid duplicating the reasoning text.
@@ -1124,9 +1204,21 @@ impl EventConverter {
             if let Some(elapsed) = tool.call.elapsed_ms.filter(|_| tool.finished) {
                 value["elapsed_ms"] = json!(elapsed);
             }
+            if let Some(redaction) = &self.redaction {
+                redaction.mask.value(&mut value);
+            }
             frames.push(event("tool", value));
         }
-        if let Some(delta) = progress.delta {
+        if let Some(mut delta) = progress.delta {
+            if let Some(redaction) = &mut self.redaction {
+                if progress.replace {
+                    redaction.answer.clear();
+                }
+                delta = redaction.mask.delta(&mut redaction.answer, &delta);
+                if delta.is_empty() && !progress.replace {
+                    return frames;
+                }
+            }
             let mut value = json!({"delta":delta});
             if progress.replace {
                 value["replace"] = json!(true);
@@ -1134,6 +1226,16 @@ impl EventConverter {
             frames.push(event("answer", value));
         }
         frames
+    }
+
+    fn finish(&mut self, frames: &mut std::collections::VecDeque<String>) {
+        if let Some(redaction) = self.redaction.take() {
+            for (kind, tail) in [("reasoning", redaction.reasoning), ("answer", redaction.answer)] {
+                if !tail.is_empty() {
+                    frames.push_back(event(kind, json!({"delta":redaction.mask.text(&tail)})));
+                }
+            }
+        }
     }
 }
 
@@ -1240,7 +1342,10 @@ impl StreamState {
             };
             if let Some(result) = outcome {
                 self.terminal = Some(match result {
-                    Ok(value) => event("done", value),
+                    Ok(value) => {
+                        self.converter.finish(&mut self.pending);
+                        event("done", value)
+                    }
                     Err(error) => stream_error(error),
                 });
             }
@@ -1263,7 +1368,13 @@ fn stream_answer(
     deadline: Instant,
     tokens: StreamTokens,
 ) -> super::HttpResponse {
-    stream_response(deadline, tokens, |events, cancel| {
+    let converter = EventConverter {
+        redaction: prepared.execution.byok.as_ref().map(|byok| StreamRedaction {
+            mask: byok.redaction.clone(), answer: String::new(), reasoning: String::new(),
+        }),
+        ..EventConverter::default()
+    };
+    stream_response(deadline, tokens, converter, |events, cancel| {
         prepared.execution.events = Some(events);
         spawn_worker(service, prepared, cancel, started)
     })
@@ -1272,6 +1383,7 @@ fn stream_answer(
 fn stream_response(
     deadline: Instant,
     tokens: StreamTokens,
+    converter: EventConverter,
     spawn: impl FnOnce(ProgressEvents, CancellationToken) -> JoinHandle<Result<Value, ApiError>>,
 ) -> super::HttpResponse {
     // The response body owns this token independently of handle_http's guard.
@@ -1321,7 +1433,7 @@ fn stream_response(
         progress,
         overflow,
         answer_too_large,
-        converter: EventConverter { stage: None },
+        converter,
         pending: Default::default(),
         tokens,
         idle: Instant::now() + Duration::from_secs(15),
@@ -1365,6 +1477,9 @@ pub(super) fn stream_fixture(service: Arc<Service>, deadline: Instant) -> super:
             history,
             tool_scope,
             events: None,
+            mode: None,
+            reasoning_effort: None,
+            byok: None,
         },
         model,
         permit,

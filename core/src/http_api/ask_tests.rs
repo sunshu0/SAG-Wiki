@@ -34,6 +34,12 @@ async fn prepare_answer(fixture: &Fixture, external: bool) -> TcpListener {
 }
 
 async fn next_request(listener: &TcpListener) -> (tokio::net::TcpStream, Value) {
+    next_request_at(listener, "/v1/chat/completions", None).await
+}
+
+async fn next_request_at(
+    listener: &TcpListener, path: &str, bearer: Option<&str>,
+) -> (tokio::net::TcpStream, Value) {
     let (mut stream, _) = listener.accept().await.unwrap();
     let mut data = vec![];
     let mut buf = [0; 4096];
@@ -43,7 +49,10 @@ async fn next_request(listener: &TcpListener) -> (tokio::net::TcpStream, Value) 
         data.extend_from_slice(&buf[..n]);
         if let Some(end) = data.windows(4).position(|p| p == b"\r\n\r\n") {
             let headers = String::from_utf8_lossy(&data[..end]).to_ascii_lowercase();
-            assert!(headers.starts_with("post /v1/chat/completions "));
+            assert!(headers.starts_with(&format!("post {path} ")));
+            if let Some(bearer) = bearer {
+                assert!(headers.lines().any(|line| line == format!("authorization: bearer {bearer}")));
+            }
             let length: usize = headers
                 .lines()
                 .find_map(|line| line.strip_prefix("content-length: "))
@@ -81,6 +90,215 @@ async fn ask(url: &str, key: &str, input: Value) -> reqwest::Response {
         .send()
         .await
         .unwrap()
+}
+
+#[tokio::test]
+async fn ask_metadata_lists_only_configured_models_and_reasoning() {
+    use crate::types::ReasoningEffort;
+
+    let f = Fixture::new().await;
+    let key = f.key("metadata").await;
+    let mut settings = f.service.store.settings().unwrap();
+    settings.answer.url = "https://api.302ai.cn/v1".into();
+    settings.answer.model = "qwen3.8-flash".into();
+    settings.answer.models.push("catalog-only".into());
+    settings.model_profiles.clear();
+    settings.model_profiles.entry("aaa-custom".into()).or_default();
+    settings.model_profiles.entry(settings.answer.model.clone()).or_default().reasoning_effort = Some(ReasoningEffort::Low);
+    f.service.store.save_settings(&settings).unwrap();
+    crate::models::save_secret(&f.service.data_dir, "answer", "metadata-fixture-secret").unwrap();
+
+    let response = f.get("/v1/ask", key["key"].as_str().unwrap()).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["sag_version"], sag_protocol::BUILD_VERSION);
+    assert_eq!(body["default_model"], "qwen3.8-flash");
+    assert_eq!(body["modes"], json!(["fast", "standard", "deep"]));
+    assert!(body["byok_enabled"].is_boolean());
+    assert_eq!(body["available_models"], json!([
+        {"id":"qwen3.8-flash", "supports_reasoning_effort":true,
+         "reasoning_efforts":["none","low","medium","high","max"], "default_reasoning_effort":"low"},
+        {"id":"aaa-custom", "supports_reasoning_effort":false,
+         "reasoning_efforts":[], "default_reasoning_effort":null}
+    ]));
+    let serialized = body.to_string();
+    assert!(!serialized.contains("metadata-fixture-secret") && !serialized.contains("api.302ai.cn"));
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn ask_modes_and_platform_model_selection() {
+    let f = Fixture::new().await;
+    let key = f.key("choices").await;
+    let key = key["key"].as_str().unwrap();
+    let answer = prepare_answer(&f, false).await;
+    let mut settings = f.service.store.settings().unwrap();
+    settings.max_tool_calls = 7;
+    settings.answer.models.push("catalog-only".into());
+    settings.model_profiles.entry("profile-only".into()).or_default();
+    f.service.store.save_settings(&settings).unwrap();
+
+    for options in [
+        json!({"mode":"invalid"}),
+        json!({"reasoning_effort":"extreme"}),
+        json!({"model":"catalog-only"}),
+        json!({"model":"unconfigured"}),
+    ] {
+        let mut input = options;
+        input["question"] = json!("test");
+        let response = ask(&f.url, key, input).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.json::<Value>().await.unwrap()["error"]["code"], "bad_request");
+    }
+
+    let model = tokio::spawn(async move {
+        for calls in [4, 7, 20] {
+            let (stream, payload) = next_request(&answer).await;
+            assert_eq!(payload["model"], "profile-only");
+            assert!(payload["messages"][0]["content"].as_str().unwrap()
+                .contains(&format!("本轮最多执行 {calls} 次工具调用")));
+            send_delta(stream, json!({"content":"ok"})).await;
+        }
+    });
+    for mode in ["fast", "standard", "deep"] {
+        let response = ask(&f.url, key, json!({"question":"test", "model":"profile-only", "mode":mode})).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["model"], "profile-only");
+        assert_eq!(body["mode"], mode);
+    }
+    model.await.unwrap();
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn ask_byok_rejects_private_destinations_and_can_be_disabled() {
+    const NAME: &str = "http_api::tests::ask_tests::ask_byok_rejects_private_destinations_and_can_be_disabled";
+    const CHILD: &str = "SAG_ASK_TEST_BYOK_BLOCKS";
+    let Ok(policy) = std::env::var(CHILD) else {
+        for policy in ["1", "0", "false"] {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, policy).env("SAG_API_ALLOW_BYOK", policy)
+                .env_remove("SAG_API_BYOK_ALLOW_INSECURE_LOCAL").output().unwrap();
+            assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "{}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        }
+        return;
+    };
+    let f = Fixture::new().await;
+    let key = f.key("byok policy").await;
+    let key = key["key"].as_str().unwrap();
+    let enabled = policy == "1";
+    let health: Value = f.get("/v1/ask", key).await.json().await.unwrap();
+    assert_eq!(health["byok_enabled"], enabled);
+    for base in ["http://127.0.0.1", "http://169.254.169.254", "https://10.0.0.1", "https://localhost",
+                 "https://[::1]", "https://[::ffff:192.168.1.1]", "https://[fc00::1]", "https://[fe80::1]"] {
+        let response = ask(&f.url, key, json!({"question":"test", "provider_override":{
+            "protocol":"openai", "base_url":base, "api_key":"fixture-key", "model":"test-model"
+        }})).await;
+        assert_eq!(response.status(), if enabled { StatusCode::BAD_REQUEST } else { StatusCode::FORBIDDEN });
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["error"]["code"], if enabled { "bad_request" } else { "byok_disabled" });
+        let serialized = body.to_string();
+        assert!(!serialized.contains("fixture-key") && !serialized.contains(base));
+    }
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn ask_byok_uses_request_key_and_redacts_json_and_sse() {
+    const NAME: &str = "http_api::tests::ask_tests::ask_byok_uses_request_key_and_redacts_json_and_sse";
+    const CHILD: &str = "SAG_ASK_TEST_BYOK_LOCAL";
+    const KEY: &str = "synthetic-byok-secret";
+    if std::env::var_os(CHILD).is_none() {
+        let result = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", NAME, "--nocapture"])
+            .env(CHILD, "1").env_remove("SAG_API_ALLOW_BYOK")
+            .env("SAG_API_BYOK_ALLOW_INSECURE_LOCAL", "1").output().unwrap();
+        assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+            "{}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+        return;
+    }
+    let f = Fixture::new().await;
+    let key = f.key("bring your own key").await;
+    let key = key["key"].as_str().unwrap();
+    let credentials = f.service.data_dir.join("credentials.json");
+    assert!(!credentials.exists());
+    let settings = serde_json::to_value(f.service.store.settings().unwrap()).unwrap();
+    let answer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://localhost:{}", answer.local_addr().unwrap().port());
+    let upstream_base = base.clone();
+    let cases = [
+        ("openai_compatible", "/chat/completions", false, true),
+        ("anthropic", "/v1/chat/completions", true, true),
+        ("gemini", "/v1beta/openai/chat/completions", false, false),
+        ("openai", "/chat/completions", true, false),
+        ("openai", "/chat/completions", false, false),
+    ];
+    let model = tokio::spawn(async move {
+        for (_, path, stream, success) in cases {
+            let (mut socket, request) = next_request_at(&answer, path, Some(KEY)).await;
+            assert_eq!(request["model"], "byok-only-model");
+            let (status, content_type, body) = if success {
+                let (first, last) = KEY.split_at(8);
+                let body = [
+                    json!({"choices":[{"delta":{"content":first,"reasoning_content":first}}]}),
+                    json!({"choices":[{"delta":{"content":format!("{last} at {upstream_base}"),"reasoning_content":last}}]}),
+                ].iter().map(|delta| format!("data: {delta}\n\n")).collect::<String>();
+                ("200 OK", "text/event-stream", format!("{body}data: [DONE]\n\n"))
+            } else if stream {
+                let error = json!({"error":{"message":format!("denied {KEY} at {upstream_base}")}});
+                ("200 OK", "text/event-stream", format!("data: {error}\n\n"))
+            } else if path.starts_with("/v1beta") {
+                ("401 Unauthorized", "text/plain", format!("denied {KEY} at {upstream_base}"))
+            } else {
+                // Even an opt-in local test provider cannot redirect its request.
+                let location = format!("{upstream_base}/redirected");
+                socket.write_all(format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+                continue;
+            };
+            socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(250), answer.accept()).await.is_err());
+    });
+    for (protocol, _, stream, success) in cases {
+        let response = ask(&f.url, key, json!({"question":"test", "mode":"fast", "stream":stream,
+            "model":"ignored-platform-model", "provider_override":{
+                "protocol":protocol, "base_url":base, "api_key":KEY, "model":"byok-only-model"
+            }
+        })).await;
+        assert_eq!(response.status(), if stream || success { StatusCode::OK } else { StatusCode::BAD_GATEWAY });
+        let body = response.text().await.unwrap();
+        assert!(!body.contains(KEY) && !body.contains(&base));
+        if stream {
+            let event = if success { "done" } else { "error" };
+            let data = body.split("\n\n").find_map(|frame| frame.strip_prefix(&format!("event: {event}\ndata: "))).unwrap();
+            let value: Value = serde_json::from_str(data).unwrap();
+            if success {
+                assert_eq!(value["mode"], "fast");
+                assert_eq!(value["model"], "byok-only-model");
+                assert_eq!(value["answer"], "*** at ***");
+                assert!(body.contains("event: reasoning\ndata: {\"delta\":\"***\"}"));
+                let answer: String = body.split("\n\n")
+                    .filter_map(|frame| frame.strip_prefix("event: answer\ndata: "))
+                    .map(|data| serde_json::from_str::<Value>(data).unwrap()["delta"].as_str().unwrap().to_owned())
+                    .collect();
+                assert_eq!(answer, "*** at ***");
+            } else {
+                assert_eq!(value["code"], "ask_failed");
+            }
+        } else if success {
+            let value: Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(value["model"], "byok-only-model");
+            assert_eq!(value["answer"], "*** at ***");
+        }
+    }
+    model.await.unwrap();
+    assert!(!credentials.exists());
+    assert_eq!(serde_json::to_value(f.service.store.settings().unwrap()).unwrap(), settings);
+    assert!(f.service.store.conversations().unwrap().is_empty());
+    f.finish().await;
 }
 
 async fn report_tools(answer: TcpListener, calls: Vec<Value>) -> (Value, Vec<String>) {
@@ -162,10 +380,11 @@ async fn api_vision_allowlist_filters_tools_and_preserves_approval() {
     let f = Fixture::new().await;
     let key = scoped_key(&f, json!([f.a])).await;
     let key = key["key"].as_str().unwrap();
-    for (require_confirmation, selected, vision_visible) in [
-        (false, vec!["read_image", "echo"], true),
-        (true, vec!["read_image", "echo"], true),
-        (false, vec!["echo"], false),
+    for (mode, require_confirmation, selected, vision_visible) in [
+        ("standard", false, vec!["read_image", "echo"], true),
+        ("deep", true, vec!["read_image", "echo"], true),
+        ("standard", false, vec!["echo"], false),
+        ("fast", false, vec!["read_image", "echo"], false),
     ] {
         let answer = prepare_answer(&f, false).await;
         let mut settings = f.service.store.settings().unwrap();
@@ -206,7 +425,7 @@ async fn api_vision_allowlist_filters_tools_and_preserves_approval() {
             send_delta(stream, json!({"content":"ok"})).await;
             Some(reply)
         });
-        let response = ask(&f.url, key, json!({"question":"读图","scope":[f.a.join("sub")]})).await;
+        let response = ask(&f.url, key, json!({"question":"读图","mode":mode,"scope":[f.a.join("sub")]})).await;
         assert_eq!(response.status(), StatusCode::OK);
         if let Some(reply) = runner.await.unwrap() {
             assert!(!reply.contains("wrong"));
@@ -270,6 +489,7 @@ async fn native_ask_auth_citations_history_and_exact_scope_for_all_knowledge_too
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["answer"], "阅读命中的原文 [1]。");
     assert_eq!(body["model"], "fixture-answer");
+    assert!(body.get("mode").is_none());
     assert_eq!(body["usage"]["total_tokens"], 98);
     assert_eq!(body["citations"][0]["n"], 1);
     assert!(body["citations"][0]["excerpt"]

@@ -103,7 +103,28 @@ curl http://127.0.0.1:24681/v1/search \
 
 没有匹配时返回 `200` 和空数组。索引仍在进行时，可以返回已有内容，搜索响应不增加索引进行标记。接口最多返回 `limit` 个原文片段。深入检索用于组装响应的候选数还受每轮候选数量设置限制。接口不分页、不生成回答或总结。
 
-## 问答读图
+## 问答
+
+<ApiEndpoint method="GET" path="/v1/ask" />
+
+返回 `sag_version`、`default_model`、`available_models`、`modes` 和 `byok_enabled`。可选模型列表以当前问答模型开头，再列出已配置模型档案的模型，重复项仅保留一次。每项包含 `id`、`supports_reasoning_effort`、`reasoning_efforts` 和 `default_reasoning_effort`。档案未设置默认思考强度时，该值为 `null`。
+
+<ApiEndpoint method="POST" path="/v1/ask" />
+
+传入 `question`，可同时在 `history` 中附上交替排列的用户和助手消息，在 `scope` 中指定服务器路径，或用 `stream: true` 接收 SSE。成功的 JSON 响应和 SSE `done` 事件都返回实际使用的模型，传入 `mode` 时也会返回所用模式。
+
+| 可选字段 | 行为 |
+| --- | --- |
+| `mode` | `fast` 最多调用工具 4 次，停用 `read_image`，模型支持时默认关闭思考或使用低档。`standard` 为默认模式，沿用服务器设置。`deep` 最多调用工具 20 次，模型支持时默认使用高档思考。 |
+| `model` | `available_models` 中的平台模型 ID，省略时使用 `default_model`。 |
+| `reasoning_effort` | 覆盖模式的思考强度。取值为 `none`、`low`、`medium`、`high` 或 `max`，可用档位取决于模型和接口。 |
+| `provider_override` | 为本次请求提供 `protocol`、`base_url`、`api_key`（1–512 个字符）和 `model`（1–200 个字符）。优先使用此对象中的模型。 |
+
+`provider_override` 的协议可填 `openai`、`openai_compatible`、`anthropic` 或 `gemini`，地址使用服务商提供的 OpenAI 兼容入口。仅提供主机地址时，Anthropic 使用 `/v1`，Gemini 使用 `/v1beta/openai`。SAG 仅访问公网 HTTPS 地址，校验并固定 DNS 解析结果，自带接口请求停用重定向和代理。仅在本地测试时可设置 `SAG_API_BYOK_ALLOW_INSECURE_LOCAL=1`，允许 HTTP 访问 `localhost` 或 `127.0.0.1`。设为 `SAG_API_ALLOW_BYOK=0` 或 `false` 可禁用自带密钥。自带模型配置只在本次请求内存中使用，响应省略上游地址和密钥。
+
+选项有误或上游地址被拦截时返回 `400 bad_request`。停用自带密钥后，传入 `provider_override` 会返回 `403 byok_disabled`。
+
+### 问答读图
 
 `POST /v1/ask` 默认不加载外部 MCP。要启用读图，在回答模型中绑定 `qbkb-vision` 的 stdio 服务并启用 `read_image`，再为 SAG 进程设置 `SAG_API_MCP_TOOLS=qbkb-vision:read_image`。白名单可按服务 ID 或名称匹配，可用逗号分隔多个条目。仍需逐次确认的工具会在 HTTP 问答中被拒绝。
 

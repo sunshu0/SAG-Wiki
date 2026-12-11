@@ -103,7 +103,28 @@ curl http://127.0.0.1:24681/v1/search \
 
 No matches returns `200` with an empty array. Already indexed content can be searched while indexing continues, with no indexing-in-progress marker in search responses. The endpoint returns up to `limit` source passages. For deep search, the per-round candidate setting also caps the number of candidates used to assemble the response. The endpoint provides no pagination, generated answers or summaries.
 
-## Image reading in Q&A
+## Q&A
+
+<ApiEndpoint method="GET" path="/v1/ask" />
+
+Returns `sag_version`, `default_model`, `available_models`, `modes` and `byok_enabled`. The model list starts with the current answer model and includes each configured model profile once. Each entry has `id`, `supports_reasoning_effort`, `reasoning_efforts` and `default_reasoning_effort`. An unset profile default is `null`.
+
+<ApiEndpoint method="POST" path="/v1/ask" />
+
+Send a `question` and, optionally, alternating user and assistant messages in `history`, server paths in `scope`, or `stream: true` for server-sent events. Successful JSON responses and SSE `done` events report the model used and include `mode` when supplied.
+
+| Optional field | Behavior |
+| --- | --- |
+| `mode` | `fast` allows 4 tool calls, disables `read_image` and defaults to off or low reasoning when supported. `standard` uses the server settings and is the default. `deep` allows 20 tool calls and defaults to high reasoning when supported. |
+| `model` | A platform model ID listed in `available_models`. When omitted, SAG uses `default_model`. |
+| `reasoning_effort` | Overrides the mode’s reasoning setting. Values are `none`, `low`, `medium`, `high` and `max`. Available levels depend on the model and endpoint. |
+| `provider_override` | Supplies `protocol`, `base_url`, `api_key` (1–512 characters) and `model` (1–200 characters) for this request. The model inside the override takes precedence. |
+
+For `provider_override`, use `openai`, `openai_compatible`, `anthropic` or `gemini` with an OpenAI-compatible base URL. Given a bare origin, SAG uses `/v1` for Anthropic and `/v1beta/openai` for Gemini. SAG requires a public HTTPS destination and validates and pins DNS results. Redirects and proxies are disabled for the supplied provider. For local tests, set `SAG_API_BYOK_ALLOW_INSECURE_LOCAL=1` to allow HTTP to `localhost` or `127.0.0.1`. Set `SAG_API_ALLOW_BYOK=0` or `false` to disable overrides. SAG keeps the override in memory for the request and omits its key and URL from responses.
+
+Invalid options or a disallowed provider address return `400 bad_request`. When overrides are disabled, a request containing one returns `403 byok_disabled`.
+
+### Image reading in Q&A
 
 `POST /v1/ask` skips external MCP by default. To enable image reading, bind the `qbkb-vision` stdio server and enable its `read_image` tool in the answer model profile, then set `SAG_API_MCP_TOOLS=qbkb-vision:read_image` in the SAG process environment. The comma-separated allowlist matches server IDs or names. HTTP Q&A declines tools that require confirmation.
 

@@ -522,6 +522,16 @@ fn model_capability(config: &ModelConfig) -> Option<&'static ModelCapability> {
             && entry.hosts.iter().any(|known| known == host)
     })
 }
+pub(crate) fn reasoning_efforts(config: &ModelConfig) -> Vec<crate::types::ReasoningEffort> {
+    model_capability(config)
+        .map(|entry| entry.levels.iter().map(|level| level.value).collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn supports_reasoning_effort(config: &ModelConfig, effort: crate::types::ReasoningEffort) -> bool {
+    responses::enabled(config) || reasoning_efforts(config).contains(&effort)
+}
+
 pub(crate) fn payload(config: &ModelConfig, messages: Vec<Value>, stream: bool) -> Result<Value> {
     let mut p = json!({"model":config.model,"messages":messages,"stream":stream});
     if stream {

@@ -831,7 +831,10 @@ async fn run_query(
         .lock()
         .unwrap()
         .remove(&(app.owner.clone(), query.id));
-    result.map_err(error)
+    result.map_err(|e| match api.and_then(|options| options.byok.as_ref()) {
+        Some(byok) => byok.redact(&e.to_string()),
+        None => error(e),
+    })
 }
 async fn execute_query(
     q: &Query,
@@ -875,14 +878,31 @@ async fn execute_query(
         });
     }
     let mut settings = state.store.settings()?;
-    if !settings.answer.models.contains(&q.model) && q.model != settings.answer.model {
+    let byok = api.and_then(|options| options.byok.as_ref());
+    if byok.is_none()
+        && q.model != settings.answer.model
+        && !settings.answer.models.contains(&q.model)
+        && !(api.is_some() && settings.model_profiles.contains_key(&q.model))
+    {
         bail!("请先在设置中添加这个问答模型")
     };
-    settings.answer.model = q.model.clone();
-    settings.answer.reasoning_effort = settings
+    let mut answer_config = byok.map_or_else(|| settings.answer.clone(), |byok| byok.config.clone());
+    answer_config.model.clone_from(&q.model);
+    let configured_effort = settings
         .model_profiles
         .get(&q.model)
         .and_then(|profile| profile.reasoning_effort);
+    answer_config.reasoning_effort = configured_effort.filter(|effort| {
+        byok.is_none() || models::supports_reasoning_effort(&answer_config, *effort)
+    });
+    if let Some(api) = api {
+        answer_config.reasoning_effort = api.reasoning_effort.or_else(|| {
+            api.mode.map_or(answer_config.reasoning_effort, |mode| mode.reasoning(&answer_config))
+        });
+    }
+    if byok.is_none() {
+        settings.answer.clone_from(&answer_config);
+    }
     let mut conversation = if chat {
         Some(match &q.conversation_id {
             Some(id) => state
@@ -1041,7 +1061,13 @@ async fn execute_query(
         }
         let http = state.model_http.client(&settings.model_proxy)?;
         if let Some(c) = &mut conversation {
-            let answer_key = models::secret(&state.data_dir, "answer")?;
+            let saved_key;
+            let (answer_http, answer_key) = if let Some(byok) = byok {
+                (&byok.client, byok.api_key.as_str())
+            } else {
+                saved_key = models::secret(&state.data_dir, "answer")?;
+                (&http, saved_key.as_str())
+            };
             let profile = settings
                 .model_profiles
                 .get(&q.model)
@@ -1055,7 +1081,10 @@ async fn execute_query(
             let mut vision_scope = None;
             if let Some(api) = api {
                 let configured = std::env::var("SAG_API_MCP_TOOLS").unwrap_or_default();
-                let allowlist = api_mcp_allowlist(&configured);
+                let mut allowlist = api_mcp_allowlist(&configured);
+                if api.mode == Some(crate::http_api::ask::AskMode::Fast) {
+                    allowlist.retain(|(_, tool)| *tool != "read_image");
+                }
                 if !allowlist.is_empty() {
                     let paths = api.tool_scope.vision_paths(&state.store)?;
                     for server in settings.mcp_servers.iter()
@@ -1154,9 +1183,9 @@ async fn execute_query(
             }
             let message = c.messages.last_mut().unwrap();
             let trace = agent::answer(
-                &http,
-                &settings.answer,
-                &answer_key,
+                answer_http,
+                &answer_config,
+                answer_key,
                 message,
                 &history,
                 settings.answer_context_tokens,
@@ -1167,7 +1196,8 @@ async fn execute_query(
                 cancel,
                 agent::AgentOptions {
                     runtime: Some(&settings.runtime),
-                    max_tool_calls: settings.max_tool_calls,
+                    max_tool_calls: api.and_then(|api| api.mode)
+                        .map_or(settings.max_tool_calls, |mode| mode.tool_limit(settings.max_tool_calls)),
                     sag2_enabled: false,
                     system_prompt: &profile.system_prompt,
                     mcp: Some(&mcp),
@@ -1242,7 +1272,11 @@ async fn execute_query(
                     "failed"
                 }
                 .into();
-                m.error = Some(e.to_string());
+                let message = e.to_string();
+                m.error = Some(match byok {
+                    Some(byok) => byok.redact(&message),
+                    None => message,
+                });
                 if let Some(context) = &mut m.context {
                     context.elapsed_ms = Some(started.elapsed().as_millis() as u64);
                 }

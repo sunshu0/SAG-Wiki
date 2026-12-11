@@ -44,6 +44,7 @@ async fn streaming_replacements_count_only_current_answer() {
     let response = stream_response(
         Instant::now() + Duration::from_secs(120),
         tokens(),
+        EventConverter::default(),
         |events, _| {
             tokio::spawn(async move {
                 for (index, letter) in ["a", "b", "c", "d"].into_iter().enumerate() {
@@ -90,6 +91,7 @@ async fn streaming_oversized_replacement_is_dropped_and_cancels_worker() {
     let response = stream_response(
         Instant::now() + Duration::from_secs(120),
         tokens(),
+        EventConverter::default(),
         |events, cancel| {
             tokio::spawn(async move {
                 events.send(Progress {
@@ -116,6 +118,7 @@ async fn streaming_reasoning_budget_drops_only_reasoning_after_limit() {
     let response = stream_response(
         Instant::now() + Duration::from_secs(120),
         tokens(),
+        EventConverter::default(),
         |events, _| {
             tokio::spawn(async move {
                 for delta in ["r".repeat(MAX_REASONING_BYTES - 1), "界".into()] {
@@ -193,6 +196,7 @@ async fn streaming_tool_events_carry_safe_summary_and_finished_elapsed() {
     let response = stream_response(
         Instant::now() + Duration::from_secs(120),
         tokens(),
+        EventConverter::default(),
         |events, _| {
             tokio::spawn(async move {
                 let list = json!({"path":r"C:\Users\孙硕\kb\IEA\marker-full"}).to_string();
@@ -259,7 +263,7 @@ async fn assert_stream_deadline(queued: usize) {
     let (ready, started) = oneshot::channel();
     let (release, wait) = oneshot::channel();
     let duration = Duration::from_secs(120);
-    let response = stream_response(Instant::now() + duration, tokens(), |events, cancel| {
+    let response = stream_response(Instant::now() + duration, tokens(), EventConverter::default(), |events, cancel| {
         tokio::spawn(async move {
             let _permit = permit;
             for count in 0..queued {
