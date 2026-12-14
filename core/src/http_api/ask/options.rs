@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use std::{
     borrow::Cow,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    ops::RangeInclusive,
     sync::Arc,
 };
 
@@ -47,6 +48,19 @@ impl AskMode {
 
 pub(super) fn bad_option(message: &str) -> ApiError {
     ApiError::new(StatusCode::BAD_REQUEST, "bad_request", message)
+}
+
+pub(super) fn parse_limit(
+    value: Option<Value>,
+    bounds: RangeInclusive<usize>,
+    message: &str,
+) -> Result<Option<usize>, ApiError> {
+    value.map(|value| {
+        serde_json::from_value::<usize>(value)
+            .ok()
+            .filter(|limit| bounds.contains(limit))
+            .ok_or_else(|| bad_option(message))
+    }).transpose()
 }
 
 pub(super) fn byok_enabled() -> bool {

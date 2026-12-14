@@ -116,9 +116,13 @@ curl http://127.0.0.1:24681/v1/search \
 | 可选字段 | 行为 |
 | --- | --- |
 | `mode` | `fast` 最多调用工具 4 次，停用 `read_image`，模型支持时默认关闭思考或使用低档。`standard` 为默认模式，沿用服务器设置。`deep` 最多调用工具 20 次，模型支持时默认使用高档思考。 |
+| `max_output_tokens` | 本次请求每次模型回答的输出 token 上限，取值为 32–65536 的整数。实际值受服务器配置的回答输出预算限制，省略时沿用原设置。 |
+| `max_tool_calls` | 本次请求的工具调用上限，取值为 0–20 的整数。覆盖模式的次数上限，设为 0 时关闭全部工具。 |
 | `model` | `available_models` 中的平台模型 ID，省略时使用 `default_model`。 |
 | `reasoning_effort` | 覆盖模式的思考强度。取值为 `none`、`low`、`medium`、`high` 或 `max`，可用档位取决于模型和接口。 |
 | `provider_override` | 为本次请求提供 `protocol`、`base_url`、`api_key`（1–512 个字符）和 `model`（1–200 个字符）。优先使用此对象中的模型。 |
+
+未设置 `SAG_ASK_TIMEOUT_SECS` 时，`deep` 请求默认总时限为 420 秒，`fast`、`standard` 和省略模式的请求为 120 秒。设置该环境变量可覆盖各模式的时限，有效范围为 1–3600 秒，无效值回退到 120 秒。读取请求体时使用 120 秒或该环境变量指定的时限。代理和客户端需为网络传输留出余量。
 
 自带密钥默认关闭。只有将 SAG 进程的 `SAG_API_ALLOW_BYOK` 显式设为 `1` 或 `true` 才会启用，忽略大小写和首尾空白。关闭时，传入 `provider_override` 会返回 `403 byok_disabled`。
 
@@ -130,7 +134,7 @@ HTTP 问答默认在系统提示词中追加 Powerfully 智能投研助手的身
 
 `POST /v1/ask` 默认不加载外部 MCP。要启用读图，在回答模型中绑定 `qbkb-vision` 的 stdio 服务并启用 `read_image`，再为 SAG 进程设置 `SAG_API_MCP_TOOLS=qbkb-vision:read_image`。白名单可按服务 ID 或名称匹配，可用逗号分隔多个条目。仍需逐次确认的工具会在 HTTP 问答中被拒绝。
 
-SAG 为每次请求传递 Key 和请求 `scope` 允许的实际目录或单文件。受限请求只能借助 stdio 读图服务。流式回答返回工具名称、安全摘要、完成状态及可用的耗时，并每隔 15 秒空闲时发送心跳。长问答可为 SAG 进程设置 `SAG_ASK_TIMEOUT_SECS=420`，代理和客户端的时限需为网络传输留出余量。
+SAG 为每次请求传递 Key 和请求 `scope` 允许的实际目录或单文件。受限请求只能借助 stdio 读图服务。流式回答返回工具名称、安全摘要、完成状态及可用的耗时，并每隔 15 秒空闲时发送心跳。
 
 ## 文件夹
 

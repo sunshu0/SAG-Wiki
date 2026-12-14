@@ -1104,13 +1104,15 @@ async fn execute_query(
                 .get(&q.model)
                 .cloned()
                 .unwrap_or_default();
-            if api.is_some() {
+            let api_tool_limit = api.and_then(|options| options.max_tool_calls);
+            let tools_disabled = api_tool_limit == Some(0);
+            if api.is_some() && !tools_disabled {
                 anyhow::ensure!(crate::http_api::ask::knowledge_tools_available(&profile), crate::http_api::ask::NO_KNOWLEDGE_TOOLS);
             }
             let mut selections = profile.mcp_tools.clone();
             let mut servers = Vec::new();
             let mut vision_scope = None;
-            if let Some(api) = api {
+            if let Some(api) = api.filter(|_| !tools_disabled) {
                 let configured = std::env::var("SAG_API_MCP_TOOLS").unwrap_or_default();
                 let mut allowlist = api_mcp_allowlist(&configured);
                 if api.mode == Some(crate::http_api::ask::AskMode::Fast) {
@@ -1136,7 +1138,7 @@ async fn execute_query(
                         ));
                     }
                 }
-            } else if !app.owner.starts_with("web:") {
+            } else if api.is_none() && !app.owner.starts_with("web:") {
                 for id in &profile.mcp_servers {
                     let server = settings
                         .mcp_servers
@@ -1161,7 +1163,7 @@ async fn execute_query(
                 vision_scope.as_ref(),
             )
             .await?;
-            if profile.sag2_enabled {
+            if profile.sag2_enabled && !tools_disabled {
                 let enabled = profile
                     .mcp_tools
                     .get(sag_mcp::ID)
@@ -1214,6 +1216,17 @@ async fn execute_query(
             }
             let message = c.messages.last_mut().unwrap();
             let system_prompt = answer_system_prompt(&profile.system_prompt, api);
+            let configured_output_tokens = settings
+                .answer_output_tokens
+                .min(settings.answer_context_tokens / 4);
+            let max_output_tokens = api.and_then(|options| options.max_output_tokens);
+            let output_tokens = max_output_tokens.map_or(configured_output_tokens, |requested| {
+                requested.min(configured_output_tokens)
+            });
+            let max_tool_calls = api_tool_limit.unwrap_or_else(|| {
+                api.and_then(|options| options.mode)
+                    .map_or(settings.max_tool_calls, |mode| mode.tool_limit(settings.max_tool_calls))
+            });
             let trace = agent::answer(
                 answer_http,
                 &answer_config,
@@ -1221,15 +1234,14 @@ async fn execute_query(
                 message,
                 &history,
                 settings.answer_context_tokens,
-                settings
-                    .answer_output_tokens
-                    .min(settings.answer_context_tokens / 4),
+                output_tokens,
                 settings.timeout_secs,
                 cancel,
                 agent::AgentOptions {
                     runtime: Some(&settings.runtime),
-                    max_tool_calls: api.and_then(|api| api.mode)
-                        .map_or(settings.max_tool_calls, |mode| mode.tool_limit(settings.max_tool_calls)),
+                    max_tool_calls,
+                    tools_disabled,
+                    enforce_output_limit: max_output_tokens.is_some(),
                     sag2_enabled: false,
                     system_prompt: &system_prompt,
                     mcp: Some(&mcp),

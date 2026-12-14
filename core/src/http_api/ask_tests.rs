@@ -172,6 +172,68 @@ async fn ask_modes_and_platform_model_selection() {
 }
 
 #[tokio::test]
+async fn ask_validates_and_applies_request_limits() {
+    let f = Fixture::new().await;
+    let key = f.key("limits").await;
+    let key = key["key"].as_str().unwrap();
+    let listener = prepare_answer(&f, false).await;
+    let mut settings = f.service.store.settings().unwrap();
+    settings.answer_context_tokens = 16384;
+    settings.answer_output_tokens = 512;
+    f.service.store.save_settings(&settings).unwrap();
+
+    for (field, value) in [
+        ("max_output_tokens", json!(31)),
+        ("max_output_tokens", json!(65537)),
+        ("max_output_tokens", json!(-1)),
+        ("max_output_tokens", json!("32")),
+        ("max_tool_calls", json!(21)),
+        ("max_tool_calls", json!(-1)),
+        ("max_tool_calls", json!(0.5)),
+    ] {
+        let mut input = json!({"question":"draft a plan"});
+        input[field] = value;
+        let response = ask(&f.url, key, input).await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(response.json::<Value>().await.unwrap()["error"]["code"], "bad_request");
+    }
+
+    let upstream = tokio::spawn(async move {
+        for (output, tool_limit) in [(Some(32), Some(0)), (Some(512), Some(20)), (None, None)] {
+            let (stream, payload) = next_request(&listener).await;
+            send_delta(stream, json!({"content":"Draft a short plan."})).await;
+            assert_eq!(payload.get("max_tokens").and_then(Value::as_u64), output);
+            match tool_limit {
+                Some(0) => {
+                    assert!(payload.get("tools").is_none());
+                    assert!(payload.get("tool_choice").is_none());
+                }
+                Some(limit) => {
+                    assert_eq!(payload["tool_choice"], "auto");
+                    assert!(payload["messages"][0]["content"].as_str().unwrap()
+                        .contains(&format!("本轮最多执行 {limit} 次工具调用")));
+                }
+                None => assert_eq!(payload["tool_choice"], "auto"),
+            }
+        }
+    });
+
+    for input in [
+        json!({"question":"draft a plan", "mode":"deep", "max_output_tokens":32, "max_tool_calls":0}),
+        json!({"question":"answer", "mode":"fast", "max_output_tokens":65536, "max_tool_calls":20}),
+        json!({"question":"answer"}),
+    ] {
+        let response = ask(&f.url, key, input.clone()).await;
+        let status = response.status();
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(status, StatusCode::OK, "request {input}: {body}");
+        assert_eq!(body["answer"], "Draft a short plan.");
+    }
+    upstream.await.unwrap();
+    f.finish().await;
+}
+
+#[tokio::test]
 async fn api_model_secrecy_applies_only_to_http_ask() {
     const NAME: &str = "http_api::tests::ask_tests::api_model_secrecy_applies_only_to_http_ask";
     const CHILD: &str = "SAG_ASK_TEST_MODEL_SECRECY";

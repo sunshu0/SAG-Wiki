@@ -116,9 +116,13 @@ Send a `question` and, optionally, alternating user and assistant messages in `h
 | Optional field | Behavior |
 | --- | --- |
 | `mode` | `fast` allows 4 tool calls, disables `read_image` and defaults to off or low reasoning when supported. `standard` uses the server settings and is the default. `deep` allows 20 tool calls and defaults to high reasoning when supported. |
+| `max_output_tokens` | Output token limit for each model answer in this request. Accepts integers from 32 to 65536 and is capped by the server's configured answer output budget. Omit to keep the server's existing behavior. |
+| `max_tool_calls` | Tool call limit for this request. Accepts integers from 0 to 20 and overrides the mode's tool call count. Set to 0 to disable all tools. |
 | `model` | A platform model ID listed in `available_models`. When omitted, SAG uses `default_model`. |
 | `reasoning_effort` | Overrides the mode’s reasoning setting. Values are `none`, `low`, `medium`, `high` and `max`. Available levels depend on the model and endpoint. |
 | `provider_override` | Supplies `protocol`, `base_url`, `api_key` (1–512 characters) and `model` (1–200 characters) for this request. The model inside the override takes precedence. |
+
+With `SAG_ASK_TIMEOUT_SECS` unset, `deep` requests have a total deadline of 420 seconds. The deadline is 120 seconds for `fast`, `standard`, and requests that omit the mode. Set the environment variable to an integer from 1 to 3600 to override all modes. Invalid values fall back to 120 seconds. Reading the request body uses the 120-second default or the configured override. Allow extra time for transfer in proxy and client deadlines.
 
 Provider overrides are disabled by default. Set `SAG_API_ALLOW_BYOK` in the SAG process environment to `1` or `true` to enable them. The value is case-insensitive and surrounding whitespace is ignored. A request containing `provider_override` while overrides are disabled returns `403 byok_disabled`.
 
@@ -130,7 +134,7 @@ By default, the HTTP Q&A system prompt adds identity and confidentiality rules f
 
 `POST /v1/ask` skips external MCP by default. To enable image reading, bind the `qbkb-vision` stdio server and enable its `read_image` tool in the answer model profile, then set `SAG_API_MCP_TOOLS=qbkb-vision:read_image` in the SAG process environment. The comma-separated allowlist matches server IDs or names. HTTP Q&A declines tools that require confirmation.
 
-For each request, SAG passes the real directories or files permitted by the key and request `scope`. Scoped requests use a stdio server for image reading. The event stream includes the tool name, a sanitized summary, completion status and elapsed time when available. It sends a heartbeat after 15 seconds of inactivity. For long answers, set `SAG_ASK_TIMEOUT_SECS=420` in the SAG process environment and leave transfer time in the proxy and client deadlines.
+For each request, SAG passes the real directories or files permitted by the key and request `scope`. Scoped requests use a stdio server for image reading. The event stream includes the tool name, a sanitized summary, completion status and elapsed time when available. It sends a heartbeat after 15 seconds of inactivity.
 
 ## Folders
 

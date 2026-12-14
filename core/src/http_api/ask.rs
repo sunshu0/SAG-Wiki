@@ -22,7 +22,7 @@ use tokio::{sync::mpsc, task::JoinHandle, time::Instant};
 use tokio_util::sync::CancellationToken;
 
 mod options;
-use options::{bad_option, byok_enabled, model_metadata, ProviderOverride, Redaction};
+use options::{bad_option, byok_enabled, model_metadata, parse_limit, ProviderOverride, Redaction};
 pub(crate) use options::{AskMode, Byok};
 
 pub(crate) struct ApiExecution {
@@ -32,6 +32,8 @@ pub(crate) struct ApiExecution {
     pub(crate) events: Option<ProgressEvents>,
     pub(crate) mode: Option<AskMode>,
     pub(crate) reasoning_effort: Option<ReasoningEffort>,
+    pub(crate) max_output_tokens: Option<usize>,
+    pub(crate) max_tool_calls: Option<usize>,
     pub(crate) byok: Option<Byok>,
 }
 
@@ -739,6 +741,8 @@ struct AskRequest {
     mode: Option<Value>,
     model: Option<String>,
     reasoning_effort: Option<Value>,
+    max_output_tokens: Option<Value>,
+    max_tool_calls: Option<Value>,
     provider_override: Option<ProviderOverride>,
 }
 
@@ -816,8 +820,12 @@ impl AskRequest {
     }
 }
 
-fn timeout() -> Duration {
-    parse_timeout(std::env::var("SAG_ASK_TIMEOUT_SECS").ok().as_deref())
+fn timeout(configured: Option<&str>, mode: Option<AskMode>) -> Duration {
+    if configured.is_none() && mode == Some(AskMode::Deep) {
+        Duration::from_secs(420)
+    } else {
+        parse_timeout(configured)
+    }
 }
 
 fn parse_timeout(configured: Option<&str>) -> Duration {
@@ -908,9 +916,17 @@ pub(super) async fn handle_post(
     id: &str,
     tokens: StreamTokens,
 ) -> Result<super::HttpResponse, ApiError> {
-    let deadline = started + timeout();
     let _cancel_on_drop = cancel.clone().drop_guard();
-    let prepared = tokio::time::timeout_at(deadline, prepare(request, &service, access, id))
+    let configured = std::env::var_os("SAG_ASK_TIMEOUT_SECS");
+    let configured = configured.as_deref().map(|value| value.to_str().unwrap_or_default());
+    // Keep the body-read deadline while the requested mode is still unknown.
+    let mut input = tokio::time::timeout_at(started + parse_timeout(configured), read_request(request))
+        .await
+        .map_err(|_| ask_timeout())??;
+    let mode = input.mode.take().map(serde_json::from_value::<AskMode>).transpose()
+        .map_err(|_| bad_option("mode 需为 fast、standard 或 deep"))?;
+    let deadline = started + timeout(configured, mode);
+    let prepared = tokio::time::timeout_at(deadline, prepare(input, mode, &service, access, id))
         .await
         .map_err(|_| ask_timeout())??;
     if prepared.stream {
@@ -932,46 +948,54 @@ struct Prepared {
     permit: tokio::sync::OwnedSemaphorePermit,
 }
 
+async fn read_request(request: Request<Incoming>) -> Result<AskRequest, ApiError> {
+    let content_type = request
+        .headers()
+        .get(hyper::header::CONTENT_TYPE)
+        .and_then(|header| header.to_str().ok())
+        .and_then(|header| header.split(';').next());
+    if !content_type.is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json")) {
+        return Err(ApiError::bad("Content-Type 必须为 application/json"));
+    }
+    let body = Limited::new(request.into_body(), 256 * 1024)
+        .collect()
+        .await
+        .map_err(|error| {
+            if error.is::<http_body_util::LengthLimitError>() {
+                ApiError::new(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "request_too_large",
+                    "请求体过大",
+                )
+            } else {
+                ApiError::bad("无法读取请求体")
+            }
+        })?;
+    let input: AskRequest = serde_json::from_slice(&body.to_bytes())
+        .map_err(|_| ApiError::bad("问答请求格式不正确"))?;
+    if input.scope.len() > 100 {
+        return Err(ApiError::bad("scope 最多包含 100 个路径"));
+    }
+    Ok(input)
+}
+
 async fn prepare(
-    request: Request<Incoming>,
-    service: &Arc<Service>,
+    mut input: AskRequest,
+    mode: Option<AskMode>,
+    service: &Service,
     access: KeyScope,
     id: &str,
 ) -> Result<Prepared, ApiError> {
     {
-        let content_type = request
-            .headers()
-            .get(hyper::header::CONTENT_TYPE)
-            .and_then(|header| header.to_str().ok())
-            .and_then(|header| header.split(';').next());
-        if !content_type.is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json"))
-        {
-            return Err(ApiError::bad("Content-Type 必须为 application/json"));
-        }
-        let body = Limited::new(request.into_body(), 256 * 1024)
-            .collect()
-            .await
-            .map_err(|error| {
-                if error.is::<http_body_util::LengthLimitError>() {
-                    ApiError::new(
-                        StatusCode::PAYLOAD_TOO_LARGE,
-                        "request_too_large",
-                        "请求体过大",
-                    )
-                } else {
-                    ApiError::bad("无法读取请求体")
-                }
-            })?;
-        let mut input: AskRequest = serde_json::from_slice(&body.to_bytes())
-            .map_err(|_| ApiError::bad("问答请求格式不正确"))?;
-        if input.scope.len() > 100 {
-            return Err(ApiError::bad("scope 最多包含 100 个路径"));
-        }
-        let mode = input.mode.take().map(serde_json::from_value::<AskMode>).transpose()
-            .map_err(|_| bad_option("mode 需为 fast、standard 或 deep"))?;
         let reasoning_effort = input.reasoning_effort.take()
             .map(serde_json::from_value::<ReasoningEffort>).transpose()
             .map_err(|_| bad_option("reasoning_effort 不受支持"))?;
+        let max_output_tokens = parse_limit(
+            input.max_output_tokens.take(), 32..=65536, "max_output_tokens 需为 32–65536 之间的整数",
+        )?;
+        let max_tool_calls = parse_limit(
+            input.max_tool_calls.take(), 0..=20, "max_tool_calls 需为 0–20 之间的整数",
+        )?;
         let settings = service.store.settings().map_err(|_| ask_failed())?;
         let model = if let Some(provider) = &input.provider_override {
             if !byok_enabled() {
@@ -1000,10 +1024,9 @@ async fn prepare(
                 ));
             }
         }
-        if settings
-            .model_profiles
-            .get(&model)
-            .is_some_and(|profile| !knowledge_tools_available(profile))
+        if max_tool_calls != Some(0)
+            && settings.model_profiles.get(&model)
+                .is_some_and(|profile| !knowledge_tools_available(profile))
         {
             return Err(knowledge_tools_not_configured());
         }
@@ -1046,6 +1069,8 @@ async fn prepare(
                 events: None,
                 mode,
                 reasoning_effort,
+                max_output_tokens,
+                max_tool_calls,
                 byok,
             },
             model,
@@ -1479,6 +1504,8 @@ pub(super) fn stream_fixture(service: Arc<Service>, deadline: Instant) -> super:
             events: None,
             mode: None,
             reasoning_effort: None,
+            max_output_tokens: None,
+            max_tool_calls: None,
             byok: None,
         },
         model,
@@ -1697,6 +1724,16 @@ mod tests {
         for configured in [None, Some(""), Some("abc"), Some("0"), Some("3601")] {
             assert_eq!(parse_timeout(configured), Duration::from_secs(120));
         }
+    }
+
+    #[test]
+    fn ask_timeout_defaults_by_mode_and_honors_environment_override() {
+        assert_eq!(timeout(None, Some(AskMode::Deep)), Duration::from_secs(420));
+        for mode in [Some(AskMode::Fast), Some(AskMode::Standard), None] {
+            assert_eq!(timeout(None, mode), Duration::from_secs(120));
+        }
+        assert_eq!(timeout(Some("37"), Some(AskMode::Deep)), Duration::from_secs(37));
+        assert_eq!(timeout(Some("invalid"), Some(AskMode::Deep)), Duration::from_secs(120));
     }
 
     #[test]
