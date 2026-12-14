@@ -2,6 +2,7 @@
 use super::{Attempt, EngineFailures, Engines};
 use crate::{
     docling::Docling,
+    figures::{FigureCollector, Manifest},
     mineru::{self, Part},
 };
 use anyhow::{ensure, Context, Result};
@@ -13,11 +14,11 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
-        mpsc,
+        mpsc, Arc,
     },
 };
 
-fn read_cached(path: &Path, limit: u64) -> Result<Option<String>> {
+pub(super) fn read_cached(path: &Path, limit: u64) -> Result<Option<String>> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
             ensure!(
@@ -40,11 +41,28 @@ fn read_cached(path: &Path, limit: u64) -> Result<Option<String>> {
         .filter(|text| !text.trim().is_empty() && text.len() as u64 <= limit))
 }
 
+/// Cached beside each part so a retry restores the pictures its text refers to.
+fn read_part_manifest(path: &Path) -> Option<Manifest> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+/// Docling prefixes a local segment with its source link. Preserve links authored in the document.
+pub(super) fn segment_body<'a>(text: &'a str, name: &str, work_prefix: &str) -> &'a str {
+    text.split_once("\n\n")
+        .filter(|(header, _)| {
+            header.starts_with(&format!("[{name}](<"))
+                && header.ends_with(">)")
+                && header.contains(work_prefix)
+        })
+        .map_or(text, |(_, body)| body)
+}
+
 struct Document<'a> {
     parts: &'a [Part],
     paths: Vec<PathBuf>,
     work: tempfile::TempDir,
     limit: u64,
+    figures: Option<&'a Arc<FigureCollector>>,
 }
 
 struct Job {
@@ -55,7 +73,13 @@ struct Job {
 }
 
 impl<'a> Document<'a> {
-    fn new(parts: &'a [Part], output: &Path, identity: &str, limit: u64) -> Result<Self> {
+    fn new(
+        parts: &'a [Part],
+        output: &Path,
+        identity: &str,
+        limit: u64,
+        figures: Option<&'a Arc<FigureCollector>>,
+    ) -> Result<Self> {
         let parent = output.parent().context("转换输出缺少父目录")?;
         let cache = parent.join(".sag-pdf-parts");
         fs::create_dir_all(&cache)?;
@@ -87,6 +111,7 @@ impl<'a> Document<'a> {
             paths,
             work,
             limit,
+            figures,
         })
     }
 
@@ -109,7 +134,20 @@ impl<'a> Document<'a> {
         let path = &self.paths[i];
         let lease = mineru::task_lock_with_wait(path, cancel, on_wait)?;
         if let Some(text) = read_cached(path, self.limit)? {
-            return Ok(PartInput::Cached(merged_size(&self.parts[i], &text)));
+            let reusable = match self.figures {
+                Some(figures) => match read_part_manifest(&path.with_extension("figures.json")) {
+                    Some(manifest) => {
+                        figures.register_manifest(&manifest);
+                        true
+                    }
+                    // Cached before figures existed: nothing to restore.
+                    None => !text.contains("<!--sag-figure:"),
+                },
+                None => true,
+            };
+            if reusable {
+                return Ok(PartInput::Cached(merged_size(&self.parts[i], &text)));
+            }
         }
         let part = &self.parts[i];
         let input = self.work.path().join(&part.name);
@@ -125,19 +163,28 @@ impl<'a> Document<'a> {
     fn publish(&self, i: usize, job: Job, cancel: &impl Fn() -> bool) -> Result<u64> {
         let text = read_cached(&job.parsed, self.limit)?
             .context("PDF 分段未生成有效正文或超过大小限制")?;
-        // A local parser may prepend a link to the temporary split input.
-        let mut body_text = text.as_str();
-        if text.starts_with(&format!("[{}](<", self.parts[i].name)) {
-            if let Some((_, body)) = text
-                .split_once("\n\n")
-                .filter(|(header, _)| header.contains(".sag-pdf-work-"))
-            {
-                ensure!(!body.trim().is_empty(), "PDF 分段未生成有效正文");
-                fs::write(&job.parsed, body)?;
-                body_text = body;
-            }
+        let body_text = segment_body(&text, &self.parts[i].name, ".sag-pdf-work-");
+        if body_text.len() != text.len() {
+            ensure!(!body_text.trim().is_empty(), "PDF 分段未生成有效正文");
+            fs::write(&job.parsed, body_text)?;
         }
         ensure!(!cancel(), "已停止转换，未发布输出");
+        if let Some(figures) = self.figures {
+            // The figures go first when possible; an unwritable sidecar must not
+            // stop an otherwise valid segment from being cached.
+            let sidecar = self.paths[i].with_extension("figures.json");
+            let described = (|| -> Result<()> {
+                let mut described = tempfile::NamedTempFile::new_in(
+                    sidecar.parent().context("PDF 分段缓存缺少父目录")?,
+                )?;
+                described.write_all(&serde_json::to_vec(&figures.part_manifest(body_text))?)?;
+                described.persist(&sidecar).map_err(|error| error.error)?;
+                Ok(())
+            })();
+            if let Err(error) = described {
+                eprintln!("PDF 分段图片清单写入失败：{error:#}");
+            }
+        }
         job.parsed
             .persist(&self.paths[i])
             .map_err(|error| error.error)?;
@@ -167,6 +214,7 @@ impl<'a> Document<'a> {
             merged.write_all(text.as_bytes())?;
         }
         ensure!(!cancel(), "已停止转换，未发布输出");
+        // Keep the markers: the caller resolves them once on the final output.
         merged.persist(output).map_err(|e| e.error)?;
         Ok(())
     }
@@ -271,12 +319,14 @@ pub(super) fn convert_document(
     cancel: &(impl Fn() -> bool + Sync),
     report: &mut impl FnMut(Attempt),
     enhanced: bool,
+    figures: Option<&Arc<FigureCollector>>,
 ) -> Result<()> {
     let doc = Document::new(
         parts,
         output,
         identity,
         settings.runtime.conversion_output_mib as u64 * 1024 * 1024,
+        figures,
     )?;
     let width = configured_cloud_width(settings, parts.len());
     let paused = AtomicBool::new(false);
@@ -297,6 +347,7 @@ pub(super) fn convert_document(
                 enhanced,
                 None,
                 Engines::Cloud(&paused),
+                figures,
             )
         },
         || std::cell::OnceCell::new(),
@@ -312,6 +363,7 @@ pub(super) fn convert_document(
                 enhanced,
                 Some(session),
                 Engines::Local,
+                figures,
             )
         },
         |session| {
@@ -362,6 +414,20 @@ where
         |parse, i, job, stop, events| parse(i, job, stop, events),
         |_| {},
     )
+}
+
+// A cloud part already tried its local fallback. Retrying the whole document
+// with system OCR would replace cached structured results from other parts.
+#[derive(Debug)]
+pub(super) struct PartFailure {
+    start: u32,
+    end: u32,
+    pub(super) cloud: bool,
+}
+impl std::fmt::Display for PartFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "PDF 第 {}–{} 页转换失败", self.start, self.end)
+    }
 }
 
 enum LocalMessage {
@@ -577,9 +643,11 @@ fn schedule_with_session<S>(
                 Event::Error(i, error) => {
                     states[i] = State::Failed;
                     let part = &doc.parts[i];
-                    failure = Some(
-                        error.context(format!("PDF 第 {}–{} 页转换失败", part.start, part.end)),
-                    );
+                    failure = Some(error.context(PartFailure {
+                        start: part.start,
+                        end: part.end,
+                        cloud: width > 0,
+                    }));
                     (i, progress_only())
                 }
             };
@@ -621,7 +689,7 @@ fn convert_parts(
     mut progress: impl FnMut(&Part, usize, usize),
     mut convert: impl FnMut(&Part, &Path, &Path) -> Result<()> + Send,
 ) -> Result<()> {
-    let doc = Document::new(parts, output, identity, limit)?;
+    let doc = Document::new(parts, output, identity, limit, None)?;
     schedule(
         &doc,
         0,
@@ -655,6 +723,53 @@ mod tests {
             .collect()
     }
     #[test]
+    fn segmented_pdf_keeps_markers_until_the_final_manifest() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join(".sag-converted/report.pdf.md");
+        std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+        let figures = crate::figures::FigureCollector::new(&output).unwrap();
+        let id = figures
+            .add_bytes(&crate::figures::test_png(300, 200, 3), "png", "图", Some(2))
+            .unwrap()
+            .unwrap();
+        let parts: Vec<_> = (1..=2)
+            .map(|page| crate::mineru::Part {
+                bytes: vec![page as u8],
+                start: page,
+                end: page,
+                name: format!("p{page}.pdf"),
+            })
+            .collect();
+        let doc = Document::new(&parts, &output, "identity", 1 << 20, Some(&figures)).unwrap();
+        schedule(
+            &doc,
+            0,
+            &|| false,
+            &mut |_| {},
+            |_, _, _, _| unreachable!(),
+            || {
+                move |i: usize, job: &Job, _: &Stop<'_>, _: &mut dyn FnMut(Attempt)| {
+                    let parsed: &std::path::Path = job.parsed.as_ref();
+                    std::fs::write(parsed, format!("page{i}<!--sag-figure:{id}-->"))?;
+                    Ok(())
+                }
+            },
+        )
+        .unwrap();
+        doc.merge(&output, &|| false).unwrap();
+        let merged = std::fs::read_to_string(&output).unwrap();
+        assert!(merged.contains("<!--sag-figure:"), "merge keeps markers: {merged}");
+        super::super::finish_figures(&output, &output, &figures).unwrap();
+        crate::figures::publish(&output).unwrap();
+        let manifest = crate::figures::read_manifest(&output).unwrap().unwrap();
+        assert_eq!(manifest.figures.len(), 1);
+        assert!(crate::figures::figure_directory(&output)
+            .unwrap()
+            .join(&manifest.figures[0].asset)
+            .is_file());
+    }
+
+    #[test]
     fn configured_cloud_width_follows_setting_and_available_parts() {
         let mut settings = Settings::default();
         assert_eq!(settings.mineru.concurrency, 2);
@@ -678,7 +793,7 @@ mod tests {
             bytes: vec![page as u8], start: page, end: page,
             name: format!("page-{page}.pdf"),
         }).collect();
-        let doc = Document::new(&parts, &output, "four-parts", 4096).unwrap();
+        let doc = Document::new(&parts, &output, "four-parts", 4096, None).unwrap();
         let mut settings = Settings::default();
         settings.mineru.enabled = true;
         settings.mineru.concurrency = 4;
@@ -707,7 +822,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let output = root.path().join("out.md");
         let parts = parts();
-        let doc = Document::new(&parts, &output, "fixture", 4096).unwrap();
+        let doc = Document::new(&parts, &output, "fixture", 4096, None).unwrap();
         let (started, first_started) = channel();
         let first_started = Mutex::new(first_started);
         let (release, wait) = channel();
@@ -795,7 +910,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let output = root.path().join("out.md");
         let parts = parts();
-        let doc = Document::new(&parts, &output, "fixture", 4096).unwrap();
+        let doc = Document::new(&parts, &output, "fixture", 4096, None).unwrap();
         let gate = (Mutex::new(false), Condvar::new());
         let wait = || -> Result<()> {
             let (guard, _) = gate
@@ -870,7 +985,7 @@ mod tests {
         let output = root.path().join("out.md");
         fs::write(&output, "previous complete text").unwrap();
         let parts = parts();
-        let doc = Document::new(&parts, &output, "fixture", 4096).unwrap();
+        let doc = Document::new(&parts, &output, "fixture", 4096, None).unwrap();
         let (entered, wait) = channel();
         let wait = Mutex::new(wait);
         let mut last = None;
@@ -934,7 +1049,7 @@ mod tests {
                     name: format!("{p}.pdf"),
                 })
                 .collect();
-            let doc = Document::new(&parts, &output, "fixture", 115).unwrap();
+            let doc = Document::new(&parts, &output, "fixture", 115, None).unwrap();
             let calls = AtomicUsize::new(0);
             let first_done = (Mutex::new(false), Condvar::new());
             // Each part fits. The range markers and expanded local asset paths
@@ -1037,8 +1152,8 @@ mod tests {
         let a_parts = parts();
         let mut b_parts = parts();
         b_parts[0].bytes.push(42);
-        let a = Document::new(&a_parts[..2], &root.path().join("a.md"), "fixture", 4096).unwrap();
-        let b = Document::new(&b_parts[..2], &root.path().join("b.md"), "fixture", 4096).unwrap();
+        let a = Document::new(&a_parts[..2], &root.path().join("a.md"), "fixture", 4096, None).unwrap();
+        let b = Document::new(&b_parts[..2], &root.path().join("b.md"), "fixture", 4096, None).unwrap();
         let slot = (Mutex::new(false), Condvar::new());
         let (holding, held) = channel();
         let (leased, owned) = channel();
@@ -1121,8 +1236,8 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let output = root.path().join("out.md");
         let parts = parts();
-        let first = Document::new(&parts[..1], &output, "fixture", 4096).unwrap();
-        let second = Document::new(&parts[..1], &output, "fixture", 4096).unwrap();
+        let first = Document::new(&parts[..1], &output, "fixture", 4096, None).unwrap();
+        let second = Document::new(&parts[..1], &output, "fixture", 4096, None).unwrap();
         let (inside, entered) = channel();
         let (release, wait) = channel();
         let wait = Mutex::new(wait);
@@ -1230,6 +1345,46 @@ mod tests {
         convert_parts(&parts()[..1], &output, "v1", 1024, &|| false, |_, _, _| {},
             |_, _, _| panic!("cached parts must not invoke parser")).unwrap();
         assert_eq!(fs::read_to_string(output).unwrap(), first);
+    }
+
+    #[test]
+    fn local_ocr_does_not_replace_successful_cloud_parts_when_another_part_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = dir.path().join("out.md");
+        fs::write(&output, "previous complete document").unwrap();
+        let parts = parts();
+        let doc = Document::new(&parts[..2], &output, "v1", 4096, None).unwrap();
+        let parser_failure = || EngineFailures {
+            messages: vec!["fixture parser failed".into()],
+            resource: false,
+            component_missing: false,
+        };
+        let fail = schedule(&doc, 1, &|| false, &mut |_| {}, |i, job, _, _| {
+            if i == 1 { return Err(parser_failure().into()); }
+            fs::write(&job.parsed, "| Product | Price |")?;
+            Ok(())
+        }, || {
+            |i, _: &Job, _: &Stop<'_>, _: &mut dyn FnMut(Attempt)| {
+                assert_eq!(i, 1);
+                Err(parser_failure().into())
+            }
+        }).unwrap_err().context("PDF enhancement failed");
+        assert!(format!("{fail:#}").contains("51–100"));
+        assert!(super::super::local_ocr::should_try(&fail));
+        assert!(!super::super::should_try_document_ocr(&fail));
+        assert_eq!(fs::read_to_string(&output).unwrap(), "previous complete document");
+
+        schedule(&doc, 1, &|| false, &mut |_| {}, |i, job, _, _| {
+            assert_eq!(i, 1, "the successful table must be reused");
+            fs::write(&job.parsed, "recovered second part")?;
+            Ok(())
+        }, || {
+            |_, _: &Job, _: &Stop<'_>, _: &mut dyn FnMut(Attempt)| panic!("unexpected local fallback")
+        }).unwrap();
+        doc.merge(&output, &|| false).unwrap();
+        let merged = fs::read_to_string(output).unwrap();
+        assert!(merged.contains("| Product | Price |"));
+        assert!(merged.contains("recovered second part"));
     }
 
     #[test]

@@ -11,6 +11,19 @@ The application data directory stores SQLite indexes, folder records, settings, 
 
 Original files stay in the folders you added. Editing and saving Markdown changes the original file. Removing an index or uninstalling the app is a different operation.
 
+## Import and export configuration
+
+In the desktop app, open **Settings → Data and privacy → Settings backup**.
+
+1. Save your settings on the old computer. Select **Export configuration** to save a `.sagconfig` file. **Password protection** is off by default. Anyone with the unencrypted file can read your keys and credentials. Keep the file private. To encrypt it, turn on password protection and set a password of at least eight characters. Forgotten passwords cannot be recovered.
+2. Copy the backup and your original documents separately to the new computer. Select **Import configuration** and choose the file to preview it. For an encrypted backup, enter the password and select **Review settings**. Only import trusted backups. They may contain MCP launch commands.
+3. Check the folder paths. Use **Choose a folder** to locate each moved folder. **Skip** also skips the publication linked to that path. Select **Import and reload**.
+4. Once you have verified that each published folder is complete, go to **Settings → Discover settings → Created by me** and select **Sync now** to resume automatic publishing for that site. Subscribed articles sync again under `sag-wiki/subscriptions` on the new computer.
+
+Backups include saved general and appearance settings, the quick search shortcut, models and their keys, MCP servers and credentials, site management keys, subscription credentials and folder settings. Back up documents, indexes, image caches and chat history separately if needed.
+
+Import replaces app settings and the MCP list. It keeps existing publication and subscription records and adds new folders. The current computer keeps its proxy, update source, conversion storage and local MinerU command.
+
 ## Change the application data location
 
 In the desktop app, open **Settings → Data and privacy → Application data location** to see the full path, open the folder or select **Change location**. Choose an existing empty folder, check the current and new paths, then select **Move and restart**.
@@ -34,7 +47,7 @@ If the app starts with `SAG_DATA_DIR` or `SAG_DESKTOP_DATA_DIR` set, these envir
 | Q&A | Questions, relevant history, tool results and citations go to the answer model; retrieval also uses Jev |
 | Automatic search summaries | Questions and selected results go to the selected summary model |
 | External MCP | Accesses local or remote resources according to the tool parameters and service |
-| Document parsing with MinerU enabled | Original documents go to the selected 302.AI or MinerU official service; results are downloaded locally. Connection tests do not upload files. |
+| Document parsing with MinerU enabled | With 302.AI or MinerU official selected, original documents go to that service and results are downloaded locally. Connection tests do not upload files. With Local MinerU, documents and results stay on this machine. |
 | Updates, conversion components and recognition models | Downloads files from the relevant distribution service |
 | Document sharing | After confirmation, selected Markdown and referenced images are uploaded to temporary sharing storage; anyone with the code can download while it remains valid |
 
@@ -44,9 +57,9 @@ Keys are kept in files accessible to the current user. Other processes running a
 
 | Action | Removes | Preserves |
 | --- | --- | --- |
-| Clear all conversations | All conversations, reasoning and tool-call logs, including previously deleted conversations | Original files, knowledge base and indexes, model settings and keys |
+| Clear all conversations | All conversations (including previously deleted ones), reasoning and tool-call logs, and the app’s copies and previews of chat photos | Original files, knowledge base and indexes, model settings and keys |
 | Remove all folders | All registered folders and their indexes | Original files, conversations, drafts and model settings |
-| Clear all data | Conversations, folders and indexes, search history, model settings, keys and drafts; resets settings | Original files |
+| Clear all data | Conversations, chat photo copies and previews, folders and indexes, search history, model settings, keys and drafts; resets settings | Original files |
 | Uninstall conversion components | SAG-managed Docling, its runtime, recognition models and download cache | Original files, converted files and existing indexes |
 
 The first three actions are under Data and privacy and each requests confirmation. Conversion removal is under **File settings → More file formats**. Cancelling the settings dialog cannot undo a confirmed cleanup.

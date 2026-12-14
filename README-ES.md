@@ -25,7 +25,13 @@
 
 https://github.com/user-attachments/assets/e9c5499d-6057-4add-ac7e-f57eae381a2f
 
-El texto básico de un PDF puede consultarse antes de que terminen el OCR y el reconocimiento avanzado de tablas en segundo plano. La indexación básica de los documentos locales compatibles de Office y RTF avanza de forma independiente. Los segmentos de un PDF reutilizan los modelos ya cargados. Consulta el [historial de cambios](CHANGELOG.md) para ver las novedades de cada versión y el [sitio de documentación](docs-site/README.md) para aprender a usar la aplicación. El enlace de descarga lleva a la última versión estable publicada.
+## Actualización 1.0.0 · Descubre y comparte
+
+- **Publica un sitio web** — Convierte una carpeta de Markdown en un sitio web con un canal RSS o publica solo el canal. Elige entre tres temas y añade una contraseña si lo deseas. Los cambios se sincronizan cada hora.
+- **Suscríbete** — Los artículos y las imágenes se guardan automáticamente en tu equipo. Lee sin conexión, busca en tu colección y haz preguntas a la IA sobre el contenido.
+- **Descubre sitios** — Explora sitios por categoría, lee los últimos artículos y suscríbete a los que te interesen.
+
+[Explorar sag.wiki →](https://sag.wiki/)
 
 ## Índice
 
@@ -126,7 +132,7 @@ Instala y abre SAG-Wiki. En la barra lateral, selecciona **Carpetas** y pulsa **
 
 Puedes usar **Búsqueda** en cuanto se indexe el texto básico. En PDF mixtos o escaneados, el OCR y el reconocimiento avanzado de tablas continúan en segundo plano. La lista de archivos indica si el texto básico ya está disponible para búsquedas y si el procesamiento adicional está pendiente, en curso o ha fallado. Si ese procesamiento falla, todavía puedes buscar en el texto que ya se indexó. En escaneos que solo contienen imágenes, la búsqueda está disponible una vez indexado el texto reconocido. Espera a que termine el procesamiento y consulta el original para comprobar la cobertura. La búsqueda rápida funciona localmente. Para la búsqueda semántica profunda, configura un modelo de decisión en **Configuración → Modelos**.
 
-Si utilizas un modelo de decisión local compatible con Jev, selecciona **Personalizado** e introduce el nombre del modelo y su URL base, por ejemplo `http://127.0.0.1:8000/v1`, o el endpoint completo de `/systemone` o `/decisions`. Si el servicio funciona sin clave de API, elige **No autenticación** en la configuración de autenticación del modelo de decisión. Esta opción omite la cabecera de autorización y elimina la clave guardada del modelo de decisión. El servicio debe implementar el protocolo de Jev con `state`, `questions` y `answers.*.noul`. En la CLI, ejecuta `sag config --url http://127.0.0.1:8000/v1 --model YOUR_MODEL --auth none`. Para volver a un servicio con clave, usa `--auth bearer --key-stdin` e introduce la clave de ese servicio.
+Si utilizas un modelo de decisión local, selecciona **Personalizado** e introduce el nombre del modelo y su URL base, por ejemplo `http://127.0.0.1:8000/v1`, o el endpoint completo de `/systemone` o `/decisions`. Si el servicio funciona sin clave de API, elige **No autenticación** en la configuración de autenticación del modelo de decisión. Esta opción omite la cabecera de autorización y elimina la clave guardada del modelo de decisión. Los endpoints que terminan en `/v1/decisions` usan Luna Decisions, que recibe los datos en `input` y devuelve una `probability` por respuesta. Los demás endpoints de decisión locales usan el protocolo de Jev con `state`, `questions` y `answers.*.noul`. En la CLI, ejecuta `sag config --url http://127.0.0.1:8000/v1 --model YOUR_MODEL --auth none`. Para volver a un servicio con clave, usa `--auth bearer --key-stdin` e introduce la clave de ese servicio.
 
 <p align="center">
   <img src="docs/assets/readme/product-search-en.png" alt="Resultados de búsqueda con el fragmento original correspondiente" width="940" />

@@ -474,7 +474,36 @@ fn query(id: &str) -> Query {
         conversation_id: None,
         replace_from: None,
         page: None,
+        images: vec![],
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn regenerating_a_photo_turn_preserves_original_photo_even_if_other_ids_are_supplied() {
+    let (dir, client, server) = start().await;
+    let (url, model) = model_server(false, Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0))).await;
+    configure(&client, url, false).await;
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(2, 2).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let data = dir.path().join("data");
+    let original = crate::chat_image::store(&data, "original.png", "png", png.get_ref()).unwrap();
+    let draft = crate::chat_image::store(&data, "draft.png", "png", png.get_ref()).unwrap();
+    let mut request = query("original-photo");
+    request.images = vec![original.id.clone()];
+    let Output::Query(first) = call(&client, Operation::RunQuery { query: request }).await else { panic!("query") };
+    let mut retry = query("retry-photo");
+    retry.conversation_id = Some(first.conversation.unwrap().id);
+    retry.question.clear();
+    retry.replace_from = Some(0);
+    retry.images = vec![draft.id];
+    let Output::Query(retried) = call(&client, Operation::RunQuery { query: retry }).await else { panic!("query") };
+    let messages = retried.conversation.unwrap().messages;
+    assert_eq!(messages.len(), 1);
+    assert_eq!(messages[0].status, "complete");
+    assert_eq!(messages[0].images.len(), 1);
+    assert_eq!(messages[0].images[0].id, original.id);
+    model.abort();
+    stop(&client, server).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1476,6 +1505,7 @@ async fn save_note_writes_an_anchored_file_and_tracks_source_changes() {
         id: 1, document_id: 1, path: source.canonicalize().unwrap().to_string_lossy().into_owned(), source_path: None, title: "guard.md".into(), heading: "guard".into(),
         content: passage.into(), start_line: 3, end_line: 5, source_ranges: vec![(start, start + passage.len())],
         source_spans: vec![SourceSpan { start_byte: start, end_byte: start + passage.len(), start_line: 3, start_column: 1, end_line: 5, end_column: 1 }],
+        figures: vec![],
         bm25: 0., score: 1., previous_score: None, table_row: false, order: 0, hash: crate::store::hash(&raw),
     };
     let message = Message {
@@ -1483,7 +1513,7 @@ async fn save_note_writes_an_anchored_file_and_tracks_source_changes() {
         created_at: Some(1_761_370_800_000), question: "权限在哪里校验？".into(), answer: "在 guard 里 [1]，再提一次 [1]。".into(),
         reasoning: String::new(), reasoning_blocks: vec![], evidence: vec![candidate], model: "test".into(),
         scope: vec![root.to_string_lossy().into_owned()], references: vec![], status: "complete".into(), error: None,
-        retrieval_question: "权限在哪里校验？".into(), tool_calls: vec![], context: None, note_path: None,
+        retrieval_question: "权限在哪里校验？".into(), tool_calls: vec![], context: None, images: vec![], image_data: vec![], note_path: None,
     };
     let conversation = sag_protocol::types::Conversation { id: "c1".into(), title: "t".into(), messages: vec![message], updated: 0, deleted: false };
     // Seed the conversation directly; RunQuery would need a model.
@@ -1641,6 +1671,177 @@ async fn mineru_settings_keep_provider_secrets_separate_and_validate_before_savi
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn notes_keep_the_pictures_of_cited_sources_and_private_copies_follow_the_history() {
+    let (dir, client, server) = start().await;
+    let root = dir.path().join("kb");
+    std::fs::create_dir_all(root.join("notes")).unwrap();
+    std::fs::create_dir_all(root.join("figs")).unwrap();
+    let png = crate::figures::test_png(300, 200, 7);
+    std::fs::write(root.join("figs/chart.png"), &png).unwrap();
+    let passage = "收入逐季增长。";
+    let source = root.join("report.md");
+    std::fs::write(&source, format!("# 报告\n\n{passage}\n")).unwrap();
+    let root = root.canonicalize().unwrap();
+    call(&client, Operation::AddRoot { path: root.to_string_lossy().into_owned() }).await;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Output::Roots(roots) = call(&client, Operation::ListRoots).await {
+                if roots.iter().any(|r| r.status == "ready" && r.count == 1) { break; }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }).await.unwrap();
+    let raw = std::fs::read(&source).unwrap();
+    let body = String::from_utf8(raw.clone()).unwrap();
+    let start = body.find(passage).unwrap();
+    let figure = FigureRef {
+        id: "f1".into(),
+        path: root.join("figs/chart.png").to_string_lossy().into_owned(),
+        caption: "收入趋势".into(),
+        page: Some(3),
+    };
+    let candidate = Candidate {
+        id: 1, document_id: 1, path: source.canonicalize().unwrap().to_string_lossy().into_owned(), source_path: None, title: "report.md".into(), heading: "报告".into(),
+        content: passage.into(), start_line: 3, end_line: 3, source_ranges: vec![(start, start + passage.len())],
+        source_spans: vec![SourceSpan { start_byte: start, end_byte: start + passage.len(), start_line: 3, start_column: 1, end_line: 3, end_column: 8 }],
+        figures: vec![figure.clone()],
+        bm25: 0., score: 1., previous_score: None, table_row: false, order: 0, hash: crate::store::hash(&raw),
+    };
+    let message = Message {
+        help: false, images: vec![], image_data: vec![],
+        created_at: Some(1_761_370_800_000), question: "收入如何变化？".into(), answer: "收入逐季增长 [1]。".into(),
+        reasoning: String::new(), reasoning_blocks: vec![], evidence: vec![candidate], model: "test".into(),
+        scope: vec![root.to_string_lossy().into_owned()], references: vec![], status: "complete".into(), error: None,
+        retrieval_question: "收入如何变化？".into(), tool_calls: vec![], context: None, note_path: None,
+    };
+    let conversation = Conversation { id: "c1".into(), title: "t".into(), messages: vec![message], updated: 0, deleted: false };
+    let Output::Info(_) = call(&client, Operation::Info).await else { panic!("info") };
+    let data = dir.path().join("data");
+    let store = crate::store::Store::open(&data.join("sag.sqlite")).unwrap();
+    store.put_conversation(&conversation).unwrap();
+    drop(store);
+
+    let Output::Note(detail) = call(&client, Operation::SaveNote {
+        conversation_id: "c1".into(), message_index: 0, target: Some(root.join("notes").to_string_lossy().into_owned()),
+        file_name: None, expected_hash: None, remember: false,
+    }).await else { panic!("note") };
+    assert_eq!(detail.summary.state, NoteSourceState::Intact);
+    let note_path = std::path::PathBuf::from(&detail.summary.path);
+    let written = std::fs::read_to_string(&note_path).unwrap();
+    let answer_at = written.find("收入逐季增长 [1]。").unwrap();
+    let figures_at = written.find("## 图片").unwrap();
+    assert!(answer_at < figures_at && figures_at < written.find("## 依据").unwrap(), "{written}");
+    assert!(written.contains("![收入趋势](") && written.contains(".assets/fig-") && written.contains("*来源 1，第 3 页*"), "{written}");
+    let copied: Vec<_> = std::fs::read_dir(note_path.with_extension("assets")).unwrap().filter_map(Result::ok).collect();
+    assert_eq!(copied.len(), 1);
+    assert_eq!(std::fs::read(copied[0].path()).unwrap(), png);
+
+    // A private copy is readable although it lives outside every knowledge folder.
+    let private = crate::figures::snapshot(&data, &figure).unwrap();
+    let Output::Text(url) = call(&client, Operation::LoadImage { path: private.path.clone() }).await else { panic!("private image") };
+    assert!(url.starts_with("data:image/png;base64,"));
+    // Clearing the history removes the copies with it.
+    call(&client, Operation::ClearConversations).await;
+    assert!(!data.join("figures").exists());
+    assert!(client.call(Operation::LoadImage { path: private.path }, Duration::from_secs(5)).await.is_err());
+    // Clearing all data removes them too, even if a new answer produced another copy.
+    let again = crate::figures::snapshot(&data, &figure).unwrap();
+    assert!(Path::new(&again.path).is_file());
+    call(&client, Operation::ClearAllData).await;
+    assert!(!data.join("figures").exists());
+    assert!(client.call(Operation::LoadImage { path: again.path }, Duration::from_secs(5)).await.is_err());
+    stop(&client, server).await;
+}
+
+#[test]
+fn answers_keep_private_copies_of_the_cited_figures_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("kb");
+    std::fs::create_dir_all(root.join(".sag-converted")).unwrap();
+    let root = root.canonicalize().unwrap();
+    let data = dir.path().join("data");
+    let store = crate::store::Store::open(&data.join("sag.sqlite")).unwrap();
+    store.add_root(&root).unwrap();
+    let output = root.join(".sag-converted/report.pdf.md");
+    let collector = crate::figures::FigureCollector::new(&output).unwrap();
+    let first = collector.add_bytes(&crate::figures::test_png(300, 200, 1), "png", "第一张", Some(1)).unwrap().unwrap();
+    let second = collector.add_bytes(&crate::figures::test_png(300, 200, 2), "png", "第二张", Some(2)).unwrap().unwrap();
+    let marked = format!("开头\n[图片：第一张]<!--sag-figure:{first}-->\n\n\n\n\n中间\n[图片：第二张]<!--sag-figure:{second}-->\n结尾\n");
+    std::fs::write(&output, collector.finalize(&marked).unwrap()).unwrap();
+    crate::figures::publish(&output).unwrap();
+    let candidate = |id: i64, lines: (usize, usize)| Candidate {
+        id, document_id: id, path: output.to_string_lossy().into_owned(), source_path: None, title: "report.pdf.md".into(), heading: String::new(),
+        content: String::new(), start_line: lines.0, end_line: lines.1, source_ranges: vec![lines], source_spans: vec![],
+        figures: vec![], bm25: 0., score: 1., previous_score: None, table_row: false, order: 0, hash: String::new(),
+    };
+    let mut message = Message {
+        help: false, images: vec![], image_data: vec![],
+        created_at: None, question: "问题".into(), answer: "只引用第一条 [1]。".into(),
+        reasoning: String::new(), reasoning_blocks: vec![], evidence: vec![candidate(1, (1, 3)), candidate(2, (7, 9))], model: "test".into(),
+        scope: vec![], references: vec![], status: "complete".into(), error: None,
+        retrieval_question: "问题".into(), tool_calls: vec![], context: None, note_path: None,
+    };
+    let answer = message.answer.clone();
+    message.evidence = super::attach_answer_figures(
+        &store,
+        &data,
+        &answer,
+        std::mem::take(&mut message.evidence),
+    );
+    let cited = &message.evidence[0].figures;
+    assert_eq!(cited.len(), 1);
+    assert_eq!(cited[0].caption, "第一张");
+    assert!(Path::new(&cited[0].path).starts_with(data.join("figures")), "cited figures are copied: {}", cited[0].path);
+    let uncited = &message.evidence[1].figures;
+    assert_eq!(uncited.len(), 1);
+    assert!(uncited[0].path.contains(".sag-figures"), "uncited figures keep their original path");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_ocr_preference_round_trips_and_old_clients_keep_it() {
+    let (_dir, client, server) = start().await;
+    let Output::Settings(mut settings) = call(&client, Operation::GetSettings).await else {
+        panic!("settings")
+    };
+    assert_eq!(settings.local_ocr, None);
+    settings.local_ocr = Some(LocalOcr::Off);
+    call(
+        &client,
+        Operation::SaveSettings {
+            settings: settings.clone(),
+            answer_key: String::new(),
+            jev_key: String::new(),
+            mineru_key: String::new(),
+            mcp_credentials: None,
+        },
+    )
+    .await;
+    let Output::Settings(saved) = call(&client, Operation::GetSettings).await else {
+        panic!("settings")
+    };
+    assert_eq!(saved.local_ocr, Some(LocalOcr::Off));
+
+    // An older client omits the field; saving unrelated settings must not reset it.
+    settings.local_ocr = None;
+    call(
+        &client,
+        Operation::SaveSettings {
+            settings: settings.clone(),
+            answer_key: String::new(),
+            jev_key: String::new(),
+            mineru_key: String::new(),
+            mcp_credentials: None,
+        },
+    )
+    .await;
+    let Output::Settings(saved) = call(&client, Operation::GetSettings).await else {
+        panic!("settings")
+    };
+    assert_eq!(saved.local_ocr, Some(LocalOcr::Off));
+    stop(&client, server).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn chat_import_uses_remembered_folder_through_service() {
     let (dir, client, server) = start().await;
     let transcripts = dir.path().join("transcripts");
@@ -1734,4 +1935,328 @@ async fn proxy_password_is_stored_with_the_model_keys_and_never_returned() {
     }, Duration::from_secs(20)).await else { panic!("a closed port must fail the probe") };
     assert!(error.to_string().contains("无法连接 127.0.0.1"), "{error}");
     stop(&client, server).await;
+}
+
+#[test]
+fn note_assets_keep_only_the_current_pictures() {
+    let dir = tempfile::tempdir().unwrap();
+    let note = dir.path().join("note.md");
+    let assets = dir.path().join("note.assets");
+    std::fs::create_dir_all(&assets).unwrap();
+    std::fs::write(assets.join("fig-keep.png"), b"png").unwrap();
+    std::fs::write(assets.join("fig-stale.png"), b"png").unwrap();
+    let figures = vec![crate::notes::NoteFigure {
+        source: 1,
+        caption: String::new(),
+        page: None,
+        relative: "note.assets/fig-keep.png".into(),
+    }];
+    super::prune_note_assets(dir.path(), &note, &figures);
+    assert!(assets.join("fig-keep.png").is_file());
+    assert!(!assets.join("fig-stale.png").exists());
+}
+
+#[test]
+fn snapshot_pruning_keeps_only_cited_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    let store = crate::store::Store::open(&data.join("sag.sqlite")).unwrap();
+    let figure = |name: &str, salt: u8| {
+        let source = dir.path().join(name);
+        std::fs::write(&source, crate::figures::test_png(300, 200, salt)).unwrap();
+        FigureRef {
+            id: format!("f{salt}"),
+            path: source.to_string_lossy().into_owned(),
+            caption: String::new(),
+            page: None,
+        }
+    };
+    let cited = crate::figures::snapshot(&data, &figure("cited.png", 1)).unwrap();
+    let uncited = crate::figures::snapshot(&data, &figure("uncited.png", 2)).unwrap();
+    for snapshot in [&cited, &uncited] {
+        let file = std::fs::File::options().write(true).open(&snapshot.path).unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        file.set_times(std::fs::FileTimes::new().set_modified(old)).unwrap();
+    }
+    let candidate = Candidate {
+        id: 1, document_id: 1, path: "/kb/a.md".into(), source_path: None,
+        title: "a.md".into(), heading: String::new(), content: String::new(),
+        start_line: 1, end_line: 1, source_ranges: vec![], source_spans: vec![],
+        figures: vec![cited.clone()], bm25: 0., score: 1., previous_score: None,
+        table_row: false, order: 0, hash: String::new(),
+    };
+    let conversation = Conversation {
+        id: "c1".into(), title: "t".into(), updated: 0, deleted: false,
+        messages: vec![Message {
+            help: false, created_at: None, question: "q".into(), answer: "a [1]".into(),
+            reasoning: String::new(), reasoning_blocks: vec![], evidence: vec![candidate],
+            model: "test".into(), scope: vec![], references: vec![],
+            status: "complete".into(), error: None, retrieval_question: "q".into(),
+            tool_calls: vec![], context: None, images: vec![], image_data: vec![],
+            note_path: None,
+        }],
+    };
+    store.put_conversation(&conversation).unwrap();
+    super::prune_figure_snapshots(&store, &data);
+    assert!(Path::new(&cited.path).is_file());
+    assert!(!Path::new(&uncited.path).exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn importing_files_copies_them_into_a_library_folder_without_overwriting() {
+    let (dir, client, server) = start().await;
+    let notes = dir.path().join("notes");
+    std::fs::create_dir(&notes).unwrap();
+    call(&client, Operation::AddRoot { path: notes.display().to_string() }).await;
+    let outside = dir.path().join("outside");
+    std::fs::create_dir(&outside).unwrap();
+    let source = outside.join("report.pdf");
+    std::fs::write(&source, b"first").unwrap();
+    let Output::Strings(created) = call(
+        &client,
+        Operation::ImportFiles { root: notes.display().to_string(), paths: vec![source.display().to_string()] },
+    )
+    .await
+    else {
+        panic!("import must report the created files")
+    };
+    assert_eq!(created.len(), 1);
+    let copied = Path::new(&created[0]);
+    assert_eq!(copied.parent().unwrap().canonicalize().unwrap(), notes.canonicalize().unwrap());
+    assert_eq!(std::fs::read(copied).unwrap(), b"first");
+    // The original stays where it was.
+    assert!(source.is_file());
+
+    // A second import of the same name never overwrites the indexed copy.
+    std::fs::write(&source, b"second").unwrap();
+    let Output::Strings(again) = call(
+        &client,
+        Operation::ImportFiles { root: notes.display().to_string(), paths: vec![source.display().to_string()] },
+    )
+    .await
+    else {
+        panic!("import must report the created files")
+    };
+    assert_ne!(again[0], created[0]);
+    assert_eq!(std::fs::read(copied).unwrap(), b"first");
+    assert!(Path::new(&again[0]).file_name().unwrap().to_string_lossy().contains("(2)"));
+
+    // A file already inside the folder is indexed in place, not duplicated.
+    let Output::Strings(in_place) = call(
+        &client,
+        Operation::ImportFiles { root: notes.display().to_string(), paths: vec![created[0].clone()] },
+    )
+    .await
+    else {
+        panic!("import must report the created files")
+    };
+    assert_eq!(in_place, vec![created[0].clone()]);
+
+    // Importing into a nested subfolder must still queue indexing under the owning root.
+    let nested = notes.join("sub").join("deep");
+    std::fs::create_dir_all(&nested).unwrap();
+    let nested_source = outside.join("nested.md");
+    std::fs::write(&nested_source, "uniquefolderimporttoken").unwrap();
+    let Output::Strings(nested_created) = call(
+        &client,
+        Operation::ImportFiles {
+            root: nested.display().to_string(),
+            paths: vec![nested_source.display().to_string()],
+        },
+    )
+    .await
+    else {
+        panic!("subfolder import must report created files")
+    };
+    assert_eq!(nested_created.len(), 1);
+    let mut found = false;
+    for _ in 0..40 {
+        let Output::Files(files) = call(&client, Operation::ListFiles).await else {
+            panic!("list_files must return files")
+        };
+        if files.iter().any(|file| file.path == nested_created[0]) {
+            found = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(found, "a file imported into a subfolder must be indexed under its owning root");
+
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn importing_files_refuses_folders_and_unregistered_destinations() {
+    let (dir, client, server) = start().await;
+    let notes = dir.path().join("notes");
+    std::fs::create_dir(&notes).unwrap();
+    call(&client, Operation::AddRoot { path: notes.display().to_string() }).await;
+    let source = dir.path().join("source.txt");
+    std::fs::write(&source, b"text").unwrap();
+    let stray = dir.path().join("elsewhere");
+    std::fs::create_dir(&stray).unwrap();
+
+    let outside = client
+        .call(
+            Operation::ImportFiles { root: stray.display().to_string(), paths: vec![source.display().to_string()] },
+            Duration::from_secs(20),
+        )
+        .await;
+    assert!(outside.is_err(), "a folder outside the library must be refused");
+
+    let directory = client
+        .call(
+            Operation::ImportFiles { root: notes.display().to_string(), paths: vec![stray.display().to_string()] },
+            Duration::from_secs(20),
+        )
+        .await;
+    assert!(directory.is_err(), "only files can be imported");
+
+    let empty = client
+        .call(Operation::ImportFiles { root: notes.display().to_string(), paths: vec![] }, Duration::from_secs(20))
+        .await;
+    assert!(empty.is_err(), "an empty selection must be refused");
+
+    let converted = notes.join(".sag-converted");
+    std::fs::create_dir(&converted).unwrap();
+    let derived = converted.join("report.pdf.md");
+    std::fs::write(&derived, b"# derived").unwrap();
+    let derived_import = client
+        .call(
+            Operation::ImportFiles { root: notes.display().to_string(), paths: vec![derived.display().to_string()] },
+            Duration::from_secs(20),
+        )
+        .await;
+    assert!(derived_import.is_err(), "files inside .sag-converted must be refused");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_clients_cannot_configure_or_test_local_mineru_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = super::Service::open(dir.path().to_path_buf()).unwrap();
+    let web_sink = super::EventSink {
+        owner: "web:session-1".into(),
+        request_id: Some("req-1".into()),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        bus: service.events.clone(),
+    };
+    let mut settings = service.store.settings().unwrap();
+    settings.mineru.provider = sag_protocol::mineru::MineruProvider::Local;
+    settings.mineru.local_command = "cmd".into();
+    let Err(save_err) = service
+        .handle(
+            Operation::SaveSettings {
+                settings: settings.clone(),
+                answer_key: String::new(),
+                jev_key: String::new(),
+                mineru_key: String::new(),
+                mcp_credentials: None,
+            },
+            &web_sink,
+        )
+        .await
+    else {
+        panic!("web client must not configure local MinerU")
+    };
+    assert!(save_err.contains("主机"), "{save_err}");
+
+    let Err(test_err) = service
+        .handle(
+            Operation::TestMineru {
+                config: settings.mineru,
+                key: String::new(),
+                model_proxy: None,
+            },
+            &web_sink,
+        )
+        .await
+    else {
+        panic!("web client must not test local MinerU")
+    };
+    assert!(test_err.contains("主机"), "{test_err}");
+}
+
+#[test]
+fn preview_document_keeps_unindexed_files_out_of_library() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("library");
+    std::fs::create_dir(&root).unwrap();
+    let store = crate::store::Store::open(&dir.path().join("sag.sqlite")).unwrap();
+    store.add_root(&root).unwrap();
+    let sheet = root.join("orders.csv");
+    let source = "item,count\napples,12\n";
+    std::fs::write(&sheet, source).unwrap();
+    let body = store.preview_document(&sheet, || false).unwrap();
+    assert!(body.contains("apples") && body.contains("12"));
+    assert!(store.files().unwrap().is_empty());
+    assert_eq!(std::fs::read_to_string(&sheet).unwrap(), source);
+    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
+    let outside = dir.path().join("private.csv");
+    std::fs::write(&outside, source).unwrap();
+    assert!(store.preview_document(&outside, || false).is_err());
+    assert!(store.preview_document(&sheet, || true).is_err());
+}
+
+#[test]
+fn web_drafts_use_stored_headers_and_desktop_drafts_are_validated() {
+    let mut settings = sag_protocol::types::Settings::default();
+    let mut stored = std::collections::BTreeMap::new();
+    stored.insert("x-opencode-session".to_string(), "sag-wiki".to_string());
+    settings.answer.headers = Some(stored.clone());
+
+    let mut web = settings.answer.clone();
+    let mut hostile = std::collections::BTreeMap::new();
+    hostile.insert("host".to_string(), "example.com".to_string());
+    web.headers = Some(hostile);
+    super::draft_model_headers("answer", &mut web, &settings, true).unwrap();
+    assert_eq!(web.headers, Some(stored));
+
+    let mut desktop = settings.answer.clone();
+    let mut hostile = std::collections::BTreeMap::new();
+    hostile.insert("host".to_string(), "example.com".to_string());
+    desktop.headers = Some(hostile);
+    assert!(super::draft_model_headers("answer", &mut desktop, &settings, false).is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn web_clients_neither_read_nor_change_model_headers() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = super::Service::open(dir.path().to_path_buf()).unwrap();
+    let mut headers = std::collections::BTreeMap::new();
+    headers.insert("x-opencode-session".to_string(), "sag-wiki".to_string());
+    let mut settings = service.store.settings().unwrap();
+    settings.answer.headers = Some(headers.clone());
+    service.store.save_settings(&settings).unwrap();
+
+    let web_sink = super::EventSink {
+        owner: "web:session-2".into(),
+        request_id: Some("req-2".into()),
+        cancel: tokio_util::sync::CancellationToken::new(),
+        bus: service.events.clone(),
+    };
+    let Ok(Output::Settings(visible)) = service.handle(Operation::GetSettings, &web_sink).await else {
+        panic!("expected settings")
+    };
+    assert_eq!(visible.answer.headers, None);
+
+    let mut edit = visible;
+    let mut changed = std::collections::BTreeMap::new();
+    changed.insert("x-title".to_string(), "web".to_string());
+    edit.answer.headers = Some(changed);
+    let result = service
+        .handle(
+            Operation::SaveSettings {
+                settings: edit,
+                answer_key: String::new(),
+                jev_key: String::new(),
+                mineru_key: String::new(),
+                mcp_credentials: None,
+            },
+            &web_sink,
+        )
+        .await;
+    assert!(result.is_ok());
+    assert_eq!(service.store.settings().unwrap().answer.headers, Some(headers));
 }

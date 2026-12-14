@@ -25,7 +25,13 @@
 
 https://github.com/user-attachments/assets/e9c5499d-6057-4add-ac7e-f57eae381a2f
 
-PDF basic text can become searchable before background OCR and table enhancement finish. Independent basic indexing keeps supported local Office/RTF documents moving, while PDF segments reuse loaded models. See the [changelog](CHANGELOG.md) for release-specific changes and the [documentation site](docs-site/README.md) for usage. The download link below points to the latest published stable Release.
+## 1.0.0 Update · Discover & Share
+
+- **Publish a website** — Turn a Markdown folder into a website with an RSS feed, or publish just the feed. Choose from three themes, add a password and sync changes hourly.
+- **Subscribe** — Save articles and images automatically to your computer. Read offline, search your collection and ask AI questions about it.
+- **Discover** — Browse sites by category, read the latest stories and follow the sites you like.
+
+[Explore sag.wiki →](https://sag.wiki/)
 
 ## Contents
 
@@ -63,7 +69,7 @@ Add a folder to make your documents, notes, and code searchable. Find a passage,
 
 The indexing figure above concerns text indexing, excluding document conversion, OCR and table recognition; it is not a whole-PDF completion-time estimate.
 
-Read and edit Markdown, preview HTML, explore related documents, or search from the terminal. PDF, Office, and EPUB documents convert out of the box; image recognition and audio/video transcription are optional components.
+Read and edit Markdown, preview HTML, explore related documents, or search from the terminal. PDF, Office, EPUB and CHM documents convert out of the box; image recognition and audio/video transcription are optional components.
 
 For image-heavy DOCX/PPTX files where only text is needed, enable **Office text only** in **Settings → File settings** (off by default). Images and embedded objects are skipped before loading; text inside images is not recognized. See the [folder guide](docs-site/content/docs/folders.en.mdx#office-text-only).
 
@@ -137,7 +143,7 @@ See the [connection and sync guide](docs-site/content/docs/data-sources.en.mdx) 
 
 Use **Search** as soon as basic text is indexed. For mixed or scanned PDFs, OCR and table enhancement continue in the background; file-list states show whether basic text is searchable, enhancement is pending/running, or enhancement failed. Existing text remains searchable after an enhancement failure; image-only scans become searchable only after recognized text is indexed. Wait for completion and check the original for full coverage. Quick search works locally; configure a decision model in **Settings → Models** for in-depth semantic retrieval.
 
-For a local Jev-compatible decision model, select **Custom** and enter its model name and base URL (for example, `http://127.0.0.1:8000/v1`), or its complete `/systemone` or `/decisions` endpoint. Choose **No authentication** under **Decision model authentication** if the service does not require an API key; this omits the authorization header and removes the saved decision model key. The service must implement Jev’s `state`, `questions`, and `answers.*.noul` protocol. For the CLI, run `sag config --url http://127.0.0.1:8000/v1 --model YOUR_MODEL --auth none`. To switch back to a keyed service, use `--auth bearer --key-stdin` and enter that service’s key.
+For a local decision model, select **Custom** and enter its model name and base URL (for example, `http://127.0.0.1:8000/v1`), or its complete `/systemone` or `/decisions` endpoint. Choose **No authentication** under **Decision model authentication** if the service does not require an API key; this omits the authorization header and removes the saved decision model key. Endpoints ending in `/v1/decisions` use Luna Decisions, which accepts `input` and returns a `probability` for each answer. Other local decision endpoints use Jev’s `state`, `questions`, and `answers.*.noul` protocol. For the CLI, run `sag config --url http://127.0.0.1:8000/v1 --model YOUR_MODEL --auth none`. To switch back to a keyed service, use `--auth bearer --key-stdin` and enter that service’s key.
 
 <p align="center">
   <img src="docs/assets/readme/product-search-en.png" alt="Search results with the matching source passage" width="940" />

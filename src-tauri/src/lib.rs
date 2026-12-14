@@ -1,7 +1,9 @@
+mod channel;
 mod cli_commands;
 mod data_directory;
 mod share;
 mod note_import;
+mod media_preview;
 mod folder_picker;
 mod updates;
 mod web_clipper;
@@ -61,6 +63,8 @@ fn output_value(output: Output) -> CommandResult<serde_json::Value> {
         Access(value) => serde_json::to_value(value).map_err(error)?,
         Roots(value) => serde_json::to_value(value).map_err(error)?,
         Entries(value) => serde_json::to_value(value).map_err(error)?,
+        QuickSearch(value) => serde_json::to_value(value).map_err(error)?,
+        EntrySearch(value) => serde_json::to_value(value).map_err(error)?,
         Files(value) => serde_json::to_value(value).map_err(error)?,
         Document(value) => serde_json::to_value(value).map_err(error)?,
         Strings(value) => serde_json::to_value(value).map_err(error)?,
@@ -403,9 +407,13 @@ async fn stop_background<R: tauri::Runtime>(state: &AppState<R>) -> CommandResul
 }
 
 remote!(list_roots() => ListRoots);
-remote!(list_entries(path:String) => ListEntries);
+remote!(list_entries(path:String,folder_times:Option<bool>) => ListEntries);
+remote!(search_quick(id:String,query:String,scope:Vec<String>,page:usize) => SearchQuick);
+remote!(search_entries(id:String,query:String,scope:Vec<String>,page:usize) => SearchEntries);
 remote!(list_files() => ListFiles);
 remote!(read_document(path:String) => ReadDocument);
+remote!(preview_pdf_page(path:String,index:usize) => PreviewPdfPage);
+remote!(preview_document(path:String) => PreviewDocument);
 remote!(read_help_document(path:String) => ReadHelpDocument);
 remote!(explore_overview(scope:String,query:String,visible:Vec<i64>) => ExploreOverview);
 remote!(explore_graph(scope:String,request_id:String) => ExploreGraph);
@@ -416,9 +424,12 @@ remote!(add_root_with_options(path:String,options:sag_protocol::types::FolderInd
 remote!(get_folder_index_options(path:String) => GetFolderIndexOptions);
 remote!(save_folder_index_options(path:String,options:sag_protocol::types::FolderIndexOptions,rebuild:bool) => SaveFolderIndexOptions);
 remote!(remove_root(path:String) => RemoveRoot);
+remote!(trash_folder(path:String) => TrashFolder);
 remote!(list_removed_directories() => RemovedDirectories);
 remote!(refresh_root(path:String) => RefreshRoot);
 remote!(reindex_all() => ReindexAll);
+remote!(reindex_file(path:String) => ReindexFile);
+remote!(import_files(root:String,paths:Vec<String>) => ImportFiles);
 remote!(retry_failed_indexes() => RetryFailedIndexes);
 remote!(get_index_status() => GetIndexStatus);
 remote!(get_index_history() => GetIndexHistory);
@@ -498,6 +509,160 @@ remote!(fold_document(id:String,document:sag_protocol::FoldDocument) => FoldDocu
 remote!(summarize_search(id:String,question:String,results:Vec<Candidate>) => SummarizeSearch);
 remote!(load_image(path:String) => LoadImage);
 remote!(get_service_info() => Info);
+
+const CHAT_IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "gif", "webp", "bmp", "tif", "tiff", "heic", "heif"];
+use sag_protocol::photo;
+
+fn chat_image_magic(extension: &str, bytes: &[u8]) -> bool {
+    match extension {
+        "jpg" | "jpeg" => bytes.starts_with(b"\xff\xd8\xff"),
+        "png" => bytes.starts_with(b"\x89PNG\r\n\x1a\n"),
+        "gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "webp" => bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        "bmp" => bytes.starts_with(b"BM"),
+        "tif" | "tiff" => bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*"),
+        "heic" | "heif" => {
+            bytes.len() >= 12
+                && &bytes[4..8] == b"ftyp"
+                && ["heic", "heix", "hevc", "hevx", "mif1", "msf1", "heim", "heis"]
+                    .iter()
+                    .any(|brand| &bytes[8..12] == brand.as_bytes())
+        }
+        _ => false,
+    }
+}
+
+fn store_chat_image(
+    data_dir: &Path,
+    generation: photo::AttachmentGeneration,
+    name: &str,
+    extension: &str,
+    bytes: &[u8],
+) -> CommandResult<ChatImage> {
+    use sha2::{Digest, Sha256};
+    use image::GenericImageView;
+    if bytes.len() > photo::MAX_BYTES {
+        return Err("照片不得超过 20 MiB".into());
+    }
+    if !chat_image_magic(extension, bytes) {
+        return Err("照片内容与扩展名不符".into());
+    }
+    // Normalize before storing so history previews stay small. HEIC is decoded
+    // later by the service because the webview and image crate cannot read it.
+    let (stored, extension, width, height) = if matches!(extension, "heic" | "heif") {
+        (bytes.to_vec(), extension.to_owned(), 0, 0)
+    } else {
+        let (source_width, source_height) = image::ImageReader::new(std::io::Cursor::new(bytes))
+            .with_guessed_format().map_err(error)?.into_dimensions().map_err(error)?;
+        photo::check_dimensions(source_width, source_height).map_err(error)?;
+        let image = image::load_from_memory(bytes).map_err(|reason| format!("无法读取照片：{reason}"))?;
+        let image = if source_width.max(source_height) > 1600 {
+            image.resize(1600, 1600, image::imageops::FilterType::Lanczos3)
+        } else {
+            image
+        };
+        let (width, height) = image.dimensions();
+        let mut output = std::io::Cursor::new(Vec::new());
+        let extension = if matches!(extension, "png" | "gif" | "bmp" | "tif" | "tiff") {
+            image
+                .write_to(&mut output, image::ImageFormat::Png)
+                .map_err(|reason| format!("无法保存照片：{reason}"))?;
+            "png"
+        } else {
+            let rgb = image.to_rgb8();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut output, 88)
+                .encode_image(&rgb)
+                .map_err(|reason| format!("无法保存照片：{reason}"))?;
+            "jpg"
+        };
+        (output.into_inner(), extension.to_owned(), width, height)
+    };
+    let _guard = generation.write_guard(data_dir).map_err(error)?;
+    let directory = data_dir.join(photo::ATTACHMENT_DIRECTORY);
+    std::fs::create_dir_all(&directory).map_err(error)?;
+    let mut hasher = Sha256::new();
+    hasher.update(name.as_bytes());
+    hasher.update(&bytes[..bytes.len().min(4096)]);
+    hasher.update(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|value| value.as_nanos())
+            .unwrap_or_default()
+            .to_le_bytes(),
+    );
+    let stem = format!("{:x}", hasher.finalize())[..32].to_owned();
+    let id = format!("{stem}.{extension}");
+    let path = directory.join(&id);
+    std::fs::write(&path, stored).map_err(error)?;
+    std::fs::write(
+        directory.join(format!("{stem}.json")),
+        serde_json::json!({ "name": name }).to_string(),
+    )
+    .map_err(error)?;
+    Ok(ChatImage {
+        id,
+        name: name.to_owned(),
+        width,
+        height,
+        path: path.display().to_string(),
+    })
+}
+
+#[tauri::command]
+async fn save_chat_image(path: String, state: State<'_, Arc<AppState>>) -> CommandResult<ChatImage> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let generation = photo::AttachmentGeneration::capture(&data_dir).map_err(error)?;
+        let path = PathBuf::from(path);
+        let extension = path
+            .extension()
+            .and_then(|value| value.to_str())
+            .map(|value| value.to_ascii_lowercase())
+            .filter(|value| CHAT_IMAGE_EXTENSIONS.contains(&value.as_str()))
+            .ok_or("请选择 JPG、PNG、WebP、GIF、BMP、TIFF 或 HEIC 照片")?;
+        let bytes = photo::read_file(&path).map_err(error)?;
+        let name = path
+            .file_name()
+            .and_then(|value| value.to_str())
+            .unwrap_or("照片")
+            .to_owned();
+        store_chat_image(&data_dir, generation, &name, &extension, &bytes)
+    }).await.map_err(error)?
+}
+
+#[tauri::command]
+async fn save_chat_image_data(
+    name: String,
+    data: String,
+    state: State<'_, Arc<AppState>>,
+) -> CommandResult<ChatImage> {
+    let data_dir = state.data_dir.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let generation = photo::AttachmentGeneration::capture(&data_dir).map_err(error)?;
+        use base64::Engine;
+        let (mime, payload) = data
+            .split_once(";base64,")
+            .ok_or("照片数据无效")?;
+        let extension = match mime.trim_start_matches("data:image/").trim() {
+            "jpeg" | "jpg" => "jpg",
+            "png" => "png",
+            "gif" => "gif",
+            "webp" => "webp",
+            "bmp" => "bmp",
+            "tiff" => "tiff",
+            "heic" | "heif" => "heic",
+            _ => return Err("不支持的聊天图片格式".into()),
+        };
+        if payload.len() > photo::MAX_BYTES.div_ceil(3) * 4 {
+            return Err("照片不得超过 20 MiB".into());
+        }
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(payload)
+            .map_err(|_| "照片数据无效".to_string())?;
+        let name = if name.trim().is_empty() { "照片".to_owned() } else { name };
+        store_chat_image(&data_dir, generation, &name, extension, &bytes)
+    }).await.map_err(error)?
+}
 #[tauri::command]
 async fn manage_api(action: sag_protocol::ApiAction, state: State<'_, Arc<AppState>>) -> CommandResult<serde_json::Value> {
     rpc(&state, Operation::Api { action }).await
@@ -600,11 +765,19 @@ fn open_browser_url(url: &str) -> CommandResult<()> {
     }
     Ok(())
 }
-fn internal_navigation(url: &tauri::Url, dev_url: Option<&tauri::Url>) -> bool {
+fn internal_navigation(url: &tauri::Url, dev_url: Option<&tauri::Url>, discover_preview: bool) -> bool {
     (url.scheme() == "tauri" && url.host_str() == Some("localhost"))
         || (matches!(url.scheme(), "http" | "https") && url.host_str() == Some("tauri.localhost"))
         || (url.scheme() == "about" && matches!(url.path(), "blank" | "srcdoc"))
         || dev_url.is_some_and(|dev| url.origin() == dev.origin())
+        || (url.scheme() == "https"
+            && url.host_str() == Some("sag.wiki")
+            && url.port().is_none()
+            && url.path() == "/")
+        || (discover_preview
+            && url.scheme() == "http"
+            && url.host_str() == Some("127.0.0.1")
+            && matches!(url.port(), Some(4175 | 4184)))
 }
 #[cfg(test)]
 mod navigation_tests {
@@ -613,15 +786,31 @@ mod navigation_tests {
     #[test]
     fn external_pages_cannot_replace_the_app_or_document() {
         for address in ["https://psycnet.apa.org/record/2010-07936-005", "https://example.org", "file:///tmp/index.html", "javascript:alert(1)"] {
-            assert!(!internal_navigation(&tauri::Url::parse(address).unwrap(), None));
+            assert!(!internal_navigation(&tauri::Url::parse(address).unwrap(), None, false));
         }
         for address in ["tauri://localhost/", "http://tauri.localhost/index.html", "about:srcdoc#chapter", "about:blank"] {
-            assert!(internal_navigation(&tauri::Url::parse(address).unwrap(), None));
+            assert!(internal_navigation(&tauri::Url::parse(address).unwrap(), None, false));
         }
         let dev = tauri::Url::parse("http://127.0.0.1:1420").unwrap();
-        assert!(internal_navigation(&dev, Some(&dev)));
-        assert!(!internal_navigation(&tauri::Url::parse("http://127.0.0.1:1433").unwrap(), Some(&dev)));
+        assert!(internal_navigation(&dev, Some(&dev), false));
+        assert!(!internal_navigation(&tauri::Url::parse("http://127.0.0.1:1433").unwrap(), Some(&dev), false));
         assert!(open_external_link("file:///tmp/index.html").is_err());
+    }
+
+    #[test]
+    fn discover_allows_production_and_opt_in_local_preview() {
+        let preview = tauri::Url::parse("http://127.0.0.1:4175/").unwrap();
+        assert!(!internal_navigation(&preview, None, false));
+        assert!(internal_navigation(&preview, None, true));
+        let rss = tauri::Url::parse("http://127.0.0.1:4184/").unwrap();
+        assert!(internal_navigation(&rss, None, true));
+        assert!(!internal_navigation(&rss, None, false));
+        let online = tauri::Url::parse("https://sag.wiki/?v=1#shared").unwrap();
+        assert!(internal_navigation(&online, None, true));
+        assert!(internal_navigation(&online, None, false));
+        for address in ["https://sag.wiki.evil.example/", "https://sag.wiki:444/", "http://sag.wiki/", "https://sag.wiki/article", "https://127.0.0.1:4175/", "http://localhost:4175/", "http://127.0.0.1:4176/"] {
+            assert!(!internal_navigation(&tauri::Url::parse(address).unwrap(), None, true));
+        }
     }
 }
 fn reveal(path: &Path) -> anyhow::Result<()> {
@@ -649,6 +838,8 @@ fn reveal(path: &Path) -> anyhow::Result<()> {
 }
 
 pub fn run() {
+    let discover_preview = cfg!(debug_assertions)
+        && std::env::var("VITE_SAG_DISCOVER_PREVIEW").as_deref() == Ok("1");
     let builder = tauri::Builder::default();
     // Detect a second Windows launch before initializing shortcuts, the tray or service.
     #[cfg(windows)]
@@ -659,9 +850,13 @@ pub fn run() {
     }));
     let app = builder
         .plugin(tauri::plugin::Builder::<tauri::Wry>::new("external-links")
-            .on_navigation(|webview, url| {
+            .on_navigation(move |webview, url| {
                 let app = webview.app_handle();
-                if internal_navigation(url, if cfg!(debug_assertions) { app.config().build.dev_url.as_ref() } else { None }) {
+                if internal_navigation(
+                    url,
+                    if cfg!(debug_assertions) { app.config().build.dev_url.as_ref() } else { None },
+                    discover_preview,
+                ) {
                     return true;
                 }
                 if let Err(error) = open_external_link(url.as_str()) {
@@ -673,6 +868,13 @@ pub fn run() {
         .plugin(tauri_plugin_global_shortcut::Builder::new().with_handler(quick_search::handle).build())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(updates::UpdateSession::default())
+        .manage(media_preview::Previews::default())
+        .register_asynchronous_uri_scheme_protocol("sag-media", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                responder.respond(media_preview::serve(&app.state::<media_preview::Previews>(), request));
+            });
+        })
         .manage(note_import::Imports::default())
         .manage(share::Shares::default())
         .setup(|app| {
@@ -793,6 +995,14 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            channel::config::export_config,
+            channel::config::import_config,
+            channel::list_sites,
+            channel::save_site,
+            channel::delete_site,
+            channel::channel_folder,
+            channel::save_channel_document,
+            channel::prepare_publish_images,
             share::prepare_share, share::upload_share, share::close_share, share::receive_share,
             share::get_share_settings, share::save_share_settings, share::share_clipboard,
             share::get_share_history, share::cancel_share,
@@ -824,11 +1034,19 @@ pub fn run() {
             quit_application,
             list_roots,
             list_entries,
+            search_entries,
+            search_quick,
             folder_picker::browse_folders,
             folder_picker::folder_locations,
             list_files,
             read_document,
+            preview_pdf_page,
+            preview_document,
+            media_preview::open_media_preview,
+            media_preview::close_media_preview,
             read_help_document,
+            save_chat_image,
+            save_chat_image_data,
             explore_overview,
             explore_graph,
             explore_neighbors,
@@ -838,9 +1056,12 @@ pub fn run() {
             get_folder_index_options,
             save_folder_index_options,
             remove_root,
+            trash_folder,
             list_removed_directories,
             refresh_root,
             reindex_all,
+            reindex_file,
+            import_files,
             retry_failed_indexes,
             get_index_status,
             get_index_history,

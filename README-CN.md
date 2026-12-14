@@ -25,7 +25,13 @@
 
 https://github.com/user-attachments/assets/082b64d1-a9d1-4697-a0e4-3ba24397da94
 
-PDF 基础文字入库后即可搜索，OCR 与表格增强在后台继续。本地 Office、RTF 等文档可独立建立基础索引，PDF 分段复用已加载的模型。各版本改动见[更新日志](CHANGELOG.md)，使用方法见[文档站](docs-site/README.md)。下方下载入口指向已发布的最新正式版。
+## 1.0.0 更新 · 发现世界，分享自己
+
+- **发布网站** — 将 Markdown 文件夹发布为网站和 RSS，也可以只发布 RSS。支持三种网站主题、密码保护和每小时自动同步。
+- **订阅内容** — 文章和图片自动保存到本地，方便离线阅读、搜索和 AI 问答。
+- **发现资讯** — 按分类浏览网站，查看近期资讯，订阅感兴趣的内容。
+
+[探索 sag.wiki →](https://sag.wiki/)
 
 ## 目录
 
@@ -63,7 +69,7 @@ PDF 基础文字入库后即可搜索，OCR 与表格增强在后台继续。本
 
 上面的索引指标指文字索引，不包含文档转换、OCR 和表格识别，不能作为整份 PDF 的完成耗时。
 
-你还可以编辑 Markdown、阅读 HTML、探索文档关联，或直接在终端搜索。PDF、Office、EPUB 等文档内置转换，直接加入同一知识库；图片识别与音视频转写按需安装组件。
+你还可以编辑 Markdown、阅读 HTML、探索文档关联，或直接在终端搜索。PDF、Office、EPUB、CHM 等文档内置转换，直接加入同一知识库；图片识别与音视频转写按需安装组件。
 
 大量附图但只需检索文字的 DOCX/PPTX，可在“设置 → 文件设置”开启“Office 仅提取文字”（默认关闭），在加载前跳过图片和内嵌对象；不识别图片中的文字。详见[文件夹使用说明](docs-site/content/docs/folders.mdx#office-仅提取文字)。
 
@@ -137,7 +143,7 @@ SAG-Wiki 本身开源免费，外部服务是否收费及费用以所选服务�
 
 基础文字入库后即可搜索。混合或扫描 PDF 的 OCR 与表格增强在后台继续，文件列表明确标注基础文字是否可搜索、增强等待中、增强中或增强失败。增强失败时已完成的文字仍可搜索；纯扫描件需等识别文字入库后才可搜索。需要完整覆盖时，请等待处理完成并核对原文。快速搜索可直接在本地使用；在“设置 → 模型设置”配置决策模型后，可以使用深入语义检索。
 
-接入兼容 Jev 协议的本地决策模型时，选择“自定义”，填写服务提供的模型名称及基础地址（如 `http://127.0.0.1:8000/v1`），或完整的 `/systemone`、`/decisions` 接口地址。服务不要求 API Key 时，将“决策模型鉴权方式”设为“无需鉴权”；此模式不发送鉴权头，并移除已保存的决策模型密钥。服务需兼容 Jev 的 `state`、`questions` 与 `answers.*.noul` 协议。CLI 可运行 `sag config --url http://127.0.0.1:8000/v1 --model YOUR_MODEL --auth none`；切回需要密钥的服务时使用 `--auth bearer --key-stdin`，并输入该服务的密钥。
+接入本地决策模型时，选择“自定义”，填写服务提供的模型名称及基础地址（如 `http://127.0.0.1:8000/v1`），或完整的 `/systemone`、`/decisions` 接口地址。服务不要求 API Key 时，将“决策模型鉴权方式”设为“无需鉴权”；此模式不发送鉴权头，并移除已保存的决策模型密钥。以 `/v1/decisions` 结尾的接口使用 Luna Decisions 协议，通过 `input` 接收输入，并在每个答案中返回 `probability`。其他本地决策接口使用 Jev 的 `state`、`questions` 与 `answers.*.noul` 协议。CLI 可运行 `sag config --url http://127.0.0.1:8000/v1 --model YOUR_MODEL --auth none`；切回需要密钥的服务时使用 `--auth bearer --key-stdin`，并输入该服务的密钥。
 
 <p align="center">
   <img src="docs/assets/readme/product-search-cn.png" alt="搜索结果与对应原文，高亮显示匹配位置" width="940" />

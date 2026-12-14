@@ -7,7 +7,65 @@ description: "Major features and improvements by version."
 
 Major changes by version. See the feature guides for instructions and the [Installation page](/en/docs/installation) for downloads.
 
-<span data-docs-changelog-sha="e58060971c74ee4450f76840652252d775c9e08f7aa52acd1fed90ea5633bba8" aria-hidden="true" />
+<span data-docs-changelog-sha="2ceb89829adc5c91fef835386889089d2930004da9bf9a43fc3689f69352984c" aria-hidden="true" />
+
+## 1.0.1
+
+- **New Discover page** (available since 1.0.0). Browse recent stories and find websites by category. Subscribe to save articles locally for offline reading, search, and Q&A.
+- **Faster retrieval** reduces wait times in Search and Q&A.
+
+## 1.0.0
+
+- **Concurrent PDF parsing with answer models**: choose 1–4 pages to recognize at once in File settings. Index details show which pages are being recognized, and results are merged in their original page order.
+- **Discover**: Browse recent stories, explore websites by category and search for feeds, with content recommendations tailored to Chinese and English users.
+- **Website publishing**: Publish local Markdown folders as websites with RSS. Choose from three themes, customize icons, set passwords and create dedicated subscription links. File changes sync hourly.
+- **Website subscriptions**: Save articles and images locally for offline reading, search and Q&A. Hourly incremental updates preserve local edits.
+- **Local file previews**: Preview original PDF layouts, images, audio, video and common documents. Unindexed files remain gray.
+- **File sorting**: Sort by name or modification time. Subscribed and published folders show the newest files first by default. Subfolders are ordered by the most recently modified file inside them.
+- **Folder management**: Optionally move original files to the system trash when removing a folder.
+- **Math rendering fixes**: Improved rendering of multi-tag equations, OCR-generated formulas and equations inside HTML tables.
+- **Figure retrieval improvements**: Increased the MinerU limit to 4,000 figures per document and improved figure retrieval and caption matching for long documents and Markdown files.
+- **Configuration transfer**: Back up app settings, model keys, site management keys and subscription credentials and import them on another computer. Password protection is optional.
+- **Custom request headers in model settings**: the answer and Jev model cards accept extra request headers (one `Name: Value` per line) for OpenAI-compatible services that require headers such as `x-opencode-session`; the headers are sent with answers, connection tests, model list fetches and image parsing, and the web client cannot read or change them.
+- Self-hosted Luna decision models now support connection tests and retrieval scoring when configured with a full `/v1/decisions` endpoint. ([#238](https://github.com/Zleap-AI/SAG-Wiki/issues/238))
+
+## 0.4.10
+
+- **Figures in answers and citations**: PDFs, Word documents and similar files parsed by MinerU or Docling keep their charts. Answers list the pictures of cited passages in citation order with their source and page; select one to enlarge it, and a cited source shows its figures at the top of the side panel.
+- **Local Markdown pictures in answers**: relative images of source documents appear among an answer's figures; external image links are still never loaded automatically.
+- **Pictures publish with the converted text**: they live in `.sag-figures` beside converted files and are replaced or removed together with the text. Pictures cited by an answer are also copied into the application data directory and removed when conversations or all data are cleared.
+- **Notes keep cited pictures**: saving an answer as a note copies its pictures into an `.assets` folder beside the note and lists them after the answer, so the note reads on its own.
+- **Inline figure display and live figure streaming**: Figures appear inline beneath matching paragraphs, list items or tables by default. Choose **Gallery** in **Settings → Chat settings → Figure display** to group them below the answer. Cited figures stream live during answer generation—appearing in the gallery immediately and promoting inline beneath settled blocks without flicker or reloads.
+- **Local MinerU CLI parsing**: document parsing settings add a **Local MinerU** provider that runs locally installed MinerU 4 (`mineru-kit`) or MinerU 2/3 (`mineru`) without API keys or cloud uploads, with automatic generation detection and shared local figure storage; web clients are blocked from modifying or testing local commands.
+- **Progressive reading for large Markdown files**: opening large Markdown files from the Files view in view mode now uses the progressive reader and defers `RichEditor` initialization until editing is requested without re-reading the document.
+- **Per-file reindexing and file import**: files can be individually re-converted and reindexed without erasing healthy index entries, local files can be imported directly into registered folders and subfolders, and wire framing resilience plus Windows figure path handling are improved.
+- **Math formula rendering and Markdown editor fixes**: opening Markdown files now renders inline and display formulas in both View and Edit modes (double-click in Edit mode to edit TeX in place while preserving delimiters); fixed cross-block swallowing on display formulas with trailing tags or punctuation, inline `$$…$$`/`\[…\]`, inner-spaced `$ … $`, numeric inline math, formulas inside ordered lists and tables, angle-bracket expressions inside display math, large-document source fallback on math-heavy sections, and search highlights mutating KaTeX markup.
+- **Steady thinking panel**: when a reasoning model repeats empty content deltas during the thinking phase, the interface no longer flips between "thinking" and "generating answer" on every chunk, and the current thinking block stays open instead of collapsing and replaying its animation.
+- **No repeated compaction in long turns**: when a turn already has tool evidence and the context is close to the budget but still fits, the app stops retrieving and answers from that evidence instead of summarizing the evidence away and fetching the same files again, reducing the wait for an answer.
+- **MCP argument recovery and large results**. SAG checks that tool arguments are a JSON object before requesting confirmation and reports invalid arguments to the model for correction. Large external MCP results are previewed first, with eligible full results saved locally for paginated reads.
+
+## 0.4.9
+
+- **Search by name** on desktop and web finds files and folders using part of their names, including archives, empty folders, and files whose contents have yet to be indexed. Browse paginated results, open folders directly, and preview documents and images.
+- **Quick search** matches names and indexed content, lists each file once, and shows content matches first. The desktop search shortcut also finds file and folder names and previews documents and images that match by name alone.
+- **Batched index writes** reduce database overhead by saving up to 32 files at a time during folder scans and index updates. Each saved batch is searchable immediately, and files awaiting an update remain searchable through their existing index entries.
+- **Long document indexing** raises the default limit for prepared text from 64 MiB to 128 MiB. If a long document exceeds its initial memory allocation, indexing retries once with a larger allocation within the total budget.
+- **Photo format detection** uses the file content, so a `.jpg` containing PNG or HEIC data can be parsed. Photos above 80 megapixels can be resized with a system image converter before parsing.
+
+## 0.4.8
+
+- **MCP knowledge-base access**: MCP clients receive read-only usage instructions, and `folders` supports `limit` / `offset` pagination so large directories no longer return every subfolder at once.
+- **Remove and restore individual files** from the knowledge base on desktop, web, or the CLI. The original file stays in place and remains excluded across restarts and reindexing. Restore it from **File settings** or run `sag add` with the same file path to index it again.
+- **CHM help files** can be added directly for search and answers, enabled by default with no EPUB conversion or component download. The table of contents becomes the heading structure, CHM files without one follow the home page and its links, and legacy encodings such as GBK and Big5 are supported. Images keep only their alternative text for now.
+- **Windows system OCR fallback** recognizes a few scanned PDF pages when Docling is unavailable: up to 20 pages per document, with pure scans over 8 pages falling back to Docling. It recognizes text only, without rebuilding layout, tables or formulas; install Docling and reindex to upgrade later.
+- **Photo parsing with a vision model** adds an independent switch for JPG, PNG, WebP, GIF, BMP, TIFF and HEIC/HEIF photos while PDFs keep the preferred parser. The default image prompt now describes the scene, main subjects, visible details and charts for semantic search.
+- **Ask about photos in chat**: the desktop and web composers accept pasted, dropped or selected photos, up to four per turn; the web workspace uploads them to the host first. Photos are sent to a vision-capable answer model with the question and stay available as thumbnails.
+- **Searchable partial indexes with warnings**: When a folder is partially indexed due to oversized files or watcher limits, the CLI can still search all indexed documents and reports skipped-file warnings in JSON output and stderr.
+- **Parallel prefiltered exact and regex matching**: `sag -F` and `-E` now use parallel traversal with whole-file prefiltering and raise the maximum result limit to 10,000.
+- **Expanded file types and custom extensions**: Added built-in support for SystemVerilog, Verilog, Hjson, FuseSoC, and common extensionless build files; `sag add --types` accepts any valid plain-text extension with NUL-byte binary sniffing.
+- **Fast local CLI search and stdio MCP**: Added `--fast` / `--mode` (local FTS5 search without a decision model) and `--hops` hop control to `sag`, along with `sag mcp --stdio` and the MCP `match` tool.
+- **Code-aware tokenization and symbol headings**: Source files are chunked along function, struct, class, and module declarations with symbol headings, alongside camelCase/snake_case sub-tokens and relative-path titles.
+- **Selective per-page PDF OCR splicing and decision cache**: Mixed PDFs send only OCR-needed pages and splice results back into page markers; repeated decision searches cache results per index version and credential config with optional Hop-0 early exit.
 
 ## 0.4.7
 

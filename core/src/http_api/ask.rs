@@ -789,6 +789,8 @@ impl AskRequest {
                 created_at: None,
                 question: user.into(),
                 answer: assistant.into(),
+                images: vec![],
+                image_data: vec![],
                 reasoning: String::new(),
                 reasoning_blocks: vec![],
                 evidence: vec![],
@@ -814,6 +816,7 @@ impl AskRequest {
                 conversation_id: None,
                 replace_from: None,
                 page: None,
+                images: vec![],
             },
             history,
         ))

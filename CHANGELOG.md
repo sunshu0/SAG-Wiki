@@ -1,5 +1,121 @@
 # 更新日志 / Changelog
 
+## 1.0.1
+
+- **新增「发现」页面**（自 1.0.0 起可用）。浏览近期资讯，按分类查找网站。订阅后，文章会自动保存到本地，方便离线阅读、搜索和提问。
+- **优化检索性能**，缩短搜索和问答时的检索等待时间。
+
+### English
+
+- **New Discover page** (available since 1.0.0). Browse recent stories and find websites by category. Subscribe to save articles locally for offline reading, search, and Q&A.
+- **Faster retrieval** reduces wait times in Search and Q&A.
+
+## 1.0.0
+
+- **大模型并行解析 PDF**：选用问答模型时，可在文件设置中将同一份 PDF 的并行页数设为 1–4。索引详情显示正在识别的页码，结果按原页序合并。
+- **发现**：新增发现页，支持浏览近期资讯、分类网站和搜索订阅源，根据语言自动匹配中英文内容。
+- **发布网站**：支持将本地 Markdown 文件夹发布为网站和 RSS，提供简洁列表、图文博客、知识库三种主题，支持自定义图标、密码保护和专属订阅链接，每小时自动同步文件的新增、修改和删除。
+- **订阅网站**：订阅的文章和图片自动保存到本地，支持离线阅读、搜索和问答，每小时增量同步，保留用户已编辑的内容。
+- **本地文件预览**：支持直接预览 PDF 原始排版、图片、音视频及常见文档，未索引的文件仍以灰色显示。
+- **文件排序**：支持按名称或修改时间排序。订阅和已发布的文件夹默认显示最近更新的文件，子文件夹按其中最近修改的文件排序。
+- **文件夹管理**：移除文件夹时可同时将原文件移入系统废纸篓或回收站。
+- **数学公式渲染修复**：修复多编号公式、OCR 识别异常及 HTML 表格内数学公式的显示问题。
+- **长文档与 Markdown 问答配图优化**：MinerU 单文档配图上限提升至 4,000 张，改善长文档配图缺失、图注错配和 Markdown 引用图片遗漏的问题。
+- **配置迁移**：可将应用设置、模型密钥、网站管理密钥和订阅凭证导出为备份，在新电脑导入。密码保护可选。
+- **模型设置支持自定义请求头**：问答模型和 Jev 模型卡片可填写额外的请求头（每行一个 `名称: 值`），用于要求 `x-opencode-session` 等协议头的第三方兼容接口；请求头随问答、测试连接、获取模型列表和图片解析发送，网页端不可见也不可修改。
+- 自建 Luna 决策模型可以使用完整的 `/v1/decisions` 地址测试连接，并为检索结果评分。([#238](https://github.com/Zleap-AI/SAG-Wiki/issues/238))
+
+### English
+
+- **Concurrent PDF parsing with answer models**: choose 1–4 pages to recognize at once in File settings. Index details show which pages are being recognized, and results are merged in their original page order.
+- **Discover**: Browse recent stories, explore websites by category and search for feeds, with content recommendations tailored to Chinese and English users.
+- **Website publishing**: Publish local Markdown folders as websites with RSS. Choose from three themes, customize icons, set passwords and create dedicated subscription links. File changes sync hourly.
+- **Website subscriptions**: Save articles and images locally for offline reading, search and Q&A. Hourly incremental updates preserve local edits.
+- **Local file previews**: Preview original PDF layouts, images, audio, video and common documents. Unindexed files remain gray.
+- **File sorting**: Sort by name or modification time. Subscribed and published folders show the newest files first by default. Subfolders are ordered by the most recently modified file inside them.
+- **Folder management**: Optionally move original files to the system trash when removing a folder.
+- **Math rendering fixes**: Improved rendering of multi-tag equations, OCR-generated formulas and equations inside HTML tables.
+- **Figure retrieval improvements**: Increased the MinerU limit to 4,000 figures per document and improved figure retrieval and caption matching for long documents and Markdown files.
+- **Configuration transfer**: Back up app settings, model keys, site management keys and subscription credentials and import them on another computer. Password protection is optional.
+- **Custom request headers in model settings**: the answer and Jev model cards accept extra request headers (one `Name: Value` per line) for OpenAI-compatible services that require headers such as `x-opencode-session`; the headers are sent with answers, connection tests, model list fetches and image parsing, and the web client cannot read or change them.
+- Self-hosted Luna decision models now support connection tests and retrieval scoring when configured with a full `/v1/decisions` endpoint. ([#238](https://github.com/Zleap-AI/SAG-Wiki/issues/238))
+
+## 0.4.10
+
+- **问答与引用展示来源图片**：MinerU、Docling 解析的 PDF、Word 等文档会保留图表，回答按引用顺序列出相关图片并标注来源和页码；点击可放大浏览，引用原文顶部也会显示片段图片。
+- **Markdown 本地图片进入回答**：源文档中的相对路径图片会显示在回答的图片来源中；外部链接图片仍然不会自动加载。
+- **图片与转换结果同批发布**：图片保存在转换目录旁的 `.sag-figures`，与正文一起发布和清理；回答引用过的图片另存应用数据目录的私有副本，清空对话或清除所有数据时一并删除。
+- **笔记保留引用图片**：保存为笔记时，引用的图片复制到笔记旁的 `.assets` 目录，并在正文后列出，笔记可单独阅读。
+- **问答附图内嵌模式与流式实时显示**：插图默认按编号或引用位置内嵌到对应段落和表格下方，可在「设置 → 问答设置 → 插图显示」切换至文末图库；回答流式输出期间实时显示引用图片，内嵌模式随段落、列表项与表格完成即时落位且保持平滑不闪烁。
+- **本地 MinerU 命令行解析**：文档解析设置新增“本地 MinerU”选项，无需密钥或上传文件即可调用本机 MinerU 4（`mineru-kit`）与 MinerU 2/3（`mineru`）解析文档，自动识别命令代际并复用本地图片资源管理；网页端禁止修改或测试本机命令。
+- **大型 Markdown 文档渐进阅读**：从文件列表以查看模式打开大型 Markdown 文档时改用渐进阅读器按需加载，点击编辑时再加载富文本编辑器且不重复读取正文。
+- **单文件重新索引与导入文件**：文件列表支持对单个文件强制重新解析与索引（保留健康索引直至替换完成），支持直接向已加入的文件夹或子目录导入本地文件，同时增强服务通信帧容错与 Windows 图片路径兼容。
+- **数学公式渲染与文档编辑修复**：打开 Markdown 文档的查看与编辑模式现在直接渲染行内与独立数学公式（编辑模式下双击可原地修改 TeX 并保留原分隔符）；修复了问答与阅读视图中带尾随编号/标点的公式跨段吞并、行内 `$$…$$`/`\[…\]`、`$ … $`、数字公式、有序列表和表格内公式、`<…>` 原文保护误转代码块、大文档公式段落回退源码以及搜索高亮破坏公式结构等问题。
+- **思考过程保持稳定**：推理模型在思考阶段重复返回空正文增量时，界面不再在“思考中”和“正在生成回答”之间反复切换，当前思考块保持展开，不再反复收起和重放展开动画。
+- **长对话不再反复压缩上下文**：本轮已取得工具证据、上下文接近预算但仍能容纳时，应用停止继续检索并依据已有证据作答，不再把本轮证据压成摘要后重新检索，减少问答等待时间。
+- **MCP 工具参数恢复与大结果分页**。SAG 在确认前检查工具参数是否为 JSON 对象，格式有误时把原因交给模型修正。外部 MCP 的大结果先返回预览，符合大小限制的完整结果会保存在本地，供模型按需分页读取。
+
+### English
+
+- **Figures in answers and citations**: PDFs, Word documents and similar files parsed by MinerU or Docling keep their charts. Answers list the pictures of cited passages in citation order with their source and page; select one to enlarge it, and a cited source shows its figures at the top of the side panel.
+- **Local Markdown pictures in answers**: relative images of source documents appear among an answer's figures; external image links are still never loaded automatically.
+- **Pictures publish with the converted text**: they live in `.sag-figures` beside converted files and are replaced or removed together with the text. Pictures cited by an answer are also copied into the application data directory and removed when conversations or all data are cleared.
+- **Notes keep cited pictures**: saving an answer as a note copies its pictures into an `.assets` folder beside the note and lists them after the answer, so the note reads on its own.
+- **Inline figure display and live figure streaming**: Figures appear inline beneath matching paragraphs, list items or tables by default. Choose **Gallery** in **Settings → Chat settings → Figure display** to group them below the answer. Cited figures stream live during answer generation—appearing in the gallery immediately and promoting inline beneath settled blocks without flicker or reloads.
+- **Local MinerU CLI parsing**: document parsing settings add a **Local MinerU** provider that runs locally installed MinerU 4 (`mineru-kit`) or MinerU 2/3 (`mineru`) without API keys or cloud uploads, with automatic generation detection and shared local figure storage; web clients are blocked from modifying or testing local commands.
+- **Progressive reading for large Markdown files**: opening large Markdown files from the Files view in view mode now uses the progressive reader and defers `RichEditor` initialization until editing is requested without re-reading the document.
+- **Per-file reindexing and file import**: files can be individually re-converted and reindexed without erasing healthy index entries, local files can be imported directly into registered folders and subfolders, and wire framing resilience plus Windows figure path handling are improved.
+- **Math formula rendering and Markdown editor fixes**: opening Markdown files now renders inline and display formulas in both View and Edit modes (double-click in Edit mode to edit TeX in place while preserving delimiters); fixed cross-block swallowing on display formulas with trailing tags or punctuation, inline `$$…$$`/`\[…\]`, inner-spaced `$ … $`, numeric inline math, formulas inside ordered lists and tables, angle-bracket expressions inside display math, large-document source fallback on math-heavy sections, and search highlights mutating KaTeX markup.
+- **Steady thinking panel**: when a reasoning model repeats empty content deltas during the thinking phase, the interface no longer flips between "thinking" and "generating answer" on every chunk, and the current thinking block stays open instead of collapsing and replaying its animation.
+- **No repeated compaction in long turns**: when a turn already has tool evidence and the context is close to the budget but still fits, the app stops retrieving and answers from that evidence instead of summarizing the evidence away and fetching the same files again, reducing the wait for an answer.
+- **MCP argument recovery and large results**. SAG checks that tool arguments are a JSON object before requesting confirmation and reports invalid arguments to the model for correction. Large external MCP results are previewed first, with eligible full results saved locally for paginated reads.
+
+## 0.4.9
+
+- 新增 **按名称搜索**。在桌面端和网页端输入部分文件名或文件夹名，即可找到尚未索引正文的文件、压缩包和空文件夹。结果支持分页，可直接打开文件夹或预览文档和图片。
+- **快速搜索**同时匹配名称和已索引的正文。同一文件只显示一次，正文命中优先。桌面端的全局快捷搜索也可以查找文件名和文件夹名，并预览仅名称匹配的文档和图片。
+- **索引分批写入**。扫描和更新文件夹索引时，每批最多写入 32 个文件，减少逐个写入的开销。已写入的结果可立即搜索，等待刷新的文件继续使用原索引。
+- **长文档索引**的默认正文准备上限从 64 MiB 提高到 128 MiB。长文档超出首次分配的内存时，索引会在总预算内增加分配并重试一次。
+- **照片识别兼容性**得到改善。`.jpg` 文件实际保存为 PNG 或 HEIC 时，也能按真实格式解析。超过 8000 万像素的照片可使用系统图像转换工具先缩小，再解析。
+
+### English
+
+- **Search by name** on desktop and web finds files and folders using part of their names, including archives, empty folders, and files whose contents have yet to be indexed. Browse paginated results, open folders directly, and preview documents and images.
+- **Quick search** matches names and indexed content, lists each file once, and shows content matches first. The desktop search shortcut also finds file and folder names and previews documents and images that match by name alone.
+- **Batched index writes** reduce database overhead by saving up to 32 files at a time during folder scans and index updates. Each saved batch is searchable immediately, and files awaiting an update remain searchable through their existing index entries.
+- **Long document indexing** raises the default limit for prepared text from 64 MiB to 128 MiB. If a long document exceeds its initial memory allocation, indexing retries once with a larger allocation within the total budget.
+- **Photo format detection** uses the file content, so a `.jpg` containing PNG or HEIC data can be parsed. Photos above 80 megapixels can be resized with a system image converter before parsing.
+
+## 0.4.8
+
+- **MCP 知识库接入**：MCP 客户端会收到只读使用说明；`folders` 支持 `limit` / `offset` 分页，大型目录不再一次返回全部子文件夹。
+- **移除与恢复单个文件**：桌面端、网页端和 CLI 均可从知识库移除单个文件，原文件保留在原位置。重启服务或重建索引后，该文件仍会被排除。可在文件设置中恢复，或用 `sag add` 指定同一文件路径恢复并重新索引。
+- **CHM 帮助文档**：`.chm` 文件直接加入即可搜索和问答，默认开启，无需先转换成 EPUB 或下载组件。目录层级保留为文档标题，没有目录的 CHM 按首页和链接顺序整理；支持 GBK、Big5 等旧编码，插图暂只保留替代文字。
+- **Windows 系统 OCR 兜底**：未安装 Docling 时，可对 PDF 中少量扫描页使用 Windows 系统 OCR；单份文档最多 20 页，纯扫描超过 8 页时回退 Docling。只识别文字，不重建版面、表格或公式；安装 Docling 后可手动重新索引升级。
+- **照片多模态解析**：新增独立开关，可用所选问答模型解析 JPG、PNG、WebP、GIF、BMP、TIFF 和 HEIC/HEIF 照片，PDF 仍按优先解析方式处理；默认图片提示词补充场景、主体、可见细节与图表描述，便于语义检索。
+- **聊天照片提问**：桌面端和网页端问答框支持粘贴、拖入或选择照片，每轮最多 4 张；网页端先上传到运行服务的主机。照片随问题交给支持图片输入的问答模型，并保留缩略图供回看。
+- **部分索引目录可用与状态提示**：文件夹因个别超大文件或监听上限处于部分索引状态时，CLI 仍可检索已索引文档，并在输出与错误流中提示跳过文件数。
+- **并行与预过滤精准匹配**：`sag -F` 与 `-E` 改用并行遍历、整文件预过滤与行级匹配，单次最大返回条数提升至 10000。
+- **扩展文件类型与自定义扩展名**：内置支持 SystemVerilog、Verilog、Hjson、FuseSoC 等硬件与系统代码格式及常见无后缀构建文件，`sag add --types` 支持任意有效纯文本扩展名并自动过滤二进制文件。
+- **CLI 本地快速检索与原生 stdio MCP**：`sag` 新增 `--fast` / `--mode`（本地 FTS5 零模型检索）与 `--hops` 跳数控制；新增 `sag mcp --stdio` 本地接入命令及 MCP `match` 工具。
+- **代码符号检索与精准切片**：代码文件按函数、结构体、类与模块声明切片并保留符号标题，同时索引驼峰、下划线子词与相对路径。
+- **PDF 按页选择性 OCR 与决策结果缓存**：混合 PDF 仅对需要 OCR 的页面抽取子集并回拼；重复决策检索按索引版本与鉴权配置缓存结果，并支持可配置的 Hop-0 早停阈值。
+
+### English
+
+- **MCP knowledge-base access**: MCP clients receive read-only usage instructions, and `folders` supports `limit` / `offset` pagination so large directories no longer return every subfolder at once.
+- **Remove and restore individual files** from the knowledge base on desktop, web, or the CLI. The original file stays in place and remains excluded across restarts and reindexing. Restore it from **File settings** or run `sag add` with the same file path to index it again.
+- **CHM help files** can be added directly for search and answers, enabled by default with no EPUB conversion or component download. The table of contents becomes the heading structure, CHM files without one follow the home page and its links, and legacy encodings such as GBK and Big5 are supported. Images keep only their alternative text for now.
+- **Windows system OCR fallback** recognizes a few scanned PDF pages when Docling is unavailable: up to 20 pages per document, with pure scans over 8 pages falling back to Docling. It recognizes text only, without rebuilding layout, tables or formulas; install Docling and reindex to upgrade later.
+- **Photo parsing with a vision model** adds an independent switch for JPG, PNG, WebP, GIF, BMP, TIFF and HEIC/HEIF photos while PDFs keep the preferred parser. The default image prompt now describes the scene, main subjects, visible details and charts for semantic search.
+- **Ask about photos in chat**: the desktop and web composers accept pasted, dropped or selected photos, up to four per turn; the web workspace uploads them to the host first. Photos are sent to a vision-capable answer model with the question and stay available as thumbnails.
+- **Searchable partial indexes with warnings**: When a folder is partially indexed due to oversized files or watcher limits, the CLI can still search all indexed documents and reports skipped-file warnings in JSON output and stderr.
+- **Parallel prefiltered exact and regex matching**: `sag -F` and `-E` now use parallel traversal with whole-file prefiltering and raise the maximum result limit to 10,000.
+- **Expanded file types and custom extensions**: Added built-in support for SystemVerilog, Verilog, Hjson, FuseSoC, and common extensionless build files; `sag add --types` accepts any valid plain-text extension with NUL-byte binary sniffing.
+- **Fast local CLI search and stdio MCP**: Added `--fast` / `--mode` (local FTS5 search without a decision model) and `--hops` hop control to `sag`, along with `sag mcp --stdio` and the MCP `match` tool.
+- **Code-aware tokenization and symbol headings**: Source files are chunked along function, struct, class, and module declarations with symbol headings, alongside camelCase/snake_case sub-tokens and relative-path titles.
+- **Selective per-page PDF OCR splicing and decision cache**: Mixed PDFs send only OCR-needed pages and splice results back into page markers; repeated decision searches cache results per index version and credential config with optional Hop-0 early exit.
+
 ## 0.4.7
 
 - **表格与公式检索**：Markdown 和 HTML 表格按完整行索引并保留表头，点击表格引用可高亮对应行；多行公式保持完整，阅读器支持 `align`、`equation` 等公式块。升级后会在后台重建 Markdown 和 HTML 索引。

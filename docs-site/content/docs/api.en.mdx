@@ -136,6 +136,12 @@ By default, the HTTP Q&A system prompt adds identity and confidentiality rules f
 
 For each request, SAG passes the real directories or files permitted by the key and request `scope`. Scoped requests use a stdio server for image reading. The event stream includes the tool name, a sanitized summary, completion status and elapsed time when available. It sends a heartbeat after 15 seconds of inactivity.
 
+## Document pages
+
+Send JSON to `POST /v1/file` with the absolute server `path` of an indexed document. You can use a path returned by a Q&A citation. The current API key controls access. For a converted document, the original file path can be used to read the indexed text.
+
+`start_line` is one-based and defaults to 1. `max_lines` accepts 1–400 and defaults to 400. The response includes `lines`, `start_line`, `end_line`, `total_lines` and `next_start_line`. Use `has_more` and `next_start_line` to continue. A page contains at most 256 KiB of text. When the byte cap limits the page, `truncated_by_bytes` is `true`.
+
 ## Folders
 
 <ApiEndpoint method="GET" path="/v1/folders" />

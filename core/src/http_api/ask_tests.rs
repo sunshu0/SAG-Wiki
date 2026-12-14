@@ -314,6 +314,7 @@ async fn api_model_secrecy_applies_only_to_http_ask() {
         conversation_id: None,
         replace_from: None,
         page: None,
+        images: vec![],
     };
     f.service.handle(sag_protocol::Operation::RunQuery { query }, &desktop).await.unwrap();
 

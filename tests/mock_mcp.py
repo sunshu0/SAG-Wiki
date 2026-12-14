@@ -16,7 +16,7 @@ for line in sys.stdin:
     if method == 'initialize':
         result = {'protocolVersion': request['params']['protocolVersion'], 'capabilities': {'tools': {}}, 'serverInfo': {'name': 'test-mcp', 'version': '1'}}
     elif method == 'tools/list':
-        result = {'tools': [{'name': name, 'description': 'Return the provided text', 'inputSchema': {'type': 'object', 'properties': {'text': {'type': 'string'}, 'delay': {'type': 'number'}, 'fail': {'type': 'boolean'}}, 'required': ['text']}} for name in ['echo', 'reverse']]}
+        result = {'tools': [{'name': name, 'description': 'Return the provided text', 'inputSchema': {'type': 'object', 'properties': {'text': {'type': 'string'}, 'size': {'type': 'integer'}, 'delay': {'type': 'number'}, 'fail': {'type': 'boolean'}}, 'required': ['text']}} for name in ['echo', 'reverse']]}
         if '--vision' in sys.argv:
             result['tools'].append({'name': 'read_image', 'description': 'Return the mock scope',
                                     'inputSchema': {'type': 'object'}})
@@ -29,7 +29,12 @@ for line in sys.stdin:
         if arguments.get('disconnect'):
             sys.exit(2)
         time.sleep(arguments.get('delay', 0))
-        result = {'content': [{'type': 'text', 'text': (arguments['text'][::-1] if params['name'] == 'reverse' else arguments['text']) + os.getenv('MCP_TEST_SUFFIX', '')}], 'isError': arguments.get('fail', False)}
+        size = arguments.get('size')
+        if isinstance(size, int) and size > 0:
+            text = 'x' * size
+        else:
+            text = (arguments['text'][::-1] if params['name'] == 'reverse' else arguments['text']) + os.getenv('MCP_TEST_SUFFIX', '')
+        result = {'content': [{'type': 'text', 'text': text}], 'isError': arguments.get('fail', False)}
     elif method == 'ping':
         result = {}
     else:

@@ -20,6 +20,7 @@ fn progress() -> Progress {
         reasoning_block: None,
         count: 0,
         tool: None,
+        evidence: vec![],
     }
 }
 

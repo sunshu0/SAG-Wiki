@@ -6,6 +6,22 @@ pub(super) fn enabled(config: &ModelConfig) -> bool {
         .is_ok_and(|url| url.path().trim_end_matches('/').ends_with("/responses"))
 }
 
+fn response_content(content: &Value) -> Value {
+    let Some(parts) = content.as_array() else { return content.clone() };
+    Value::Array(
+        parts
+            .iter()
+            .map(|part| match part["type"].as_str() {
+                Some("image_url") => {
+                    json!({"type":"input_image","image_url":part["image_url"]["url"].clone()})
+                }
+                Some("text") => json!({"type":"input_text","text":part["text"].clone()}),
+                _ => part.clone(),
+            })
+            .collect(),
+    )
+}
+
 fn request_payload(payload: &Value) -> Value {
     let mut input = vec![];
     for message in payload["messages"].as_array().unwrap() {
@@ -16,7 +32,7 @@ fn request_payload(payload: &Value) -> Value {
             input.push(json!({"type":"function_call_output","call_id":message["tool_call_id"],"output":message["content"]}));
         } else {
             if !message["content"].is_null() {
-                input.push(json!({"role":message["role"],"content":message["content"]}));
+                input.push(json!({"role":message["role"],"content":response_content(&message["content"])}));
             }
             if let Some(calls) = message["tool_calls"].as_array() {
                 for call in calls {
@@ -77,6 +93,7 @@ pub(super) async fn turn(
         key,
         &request_payload(payload),
         timeout,
+        config.headers.as_ref(),
         runtime,
         cancel,
     )
@@ -169,7 +186,8 @@ pub(super) async fn turn(
                     };
                     return Err(anyhow::Error::new(RequestError {
                         status: 400,
-                        detail: redact(&detail.to_string(), key),
+                        requires_systemone: false,
+                        detail: redact(&detail.to_string(), key, config.headers.as_ref()),
                     })
                     .context("Responses 模型生成失败"));
                 }
@@ -215,6 +233,11 @@ mod tests {
                 listener.local_addr().unwrap()
             ),
             model: "gpt-6-astra".into(),
+            headers: Some({
+                let mut headers = std::collections::BTreeMap::new();
+                headers.insert("x-opencode-session".to_string(), "sag-wiki".to_string());
+                headers
+            }),
             ..Default::default()
         };
         let handle = std::thread::spawn(move || {
@@ -230,6 +253,7 @@ mod tests {
                 if let Some(end)=bytes.windows(4).position(|w|w==b"\r\n\r\n") {
                     let header=String::from_utf8_lossy(&bytes[..end]);
                     assert!(header.starts_with("POST /v1/responses?route=test HTTP/1.1"));
+                    assert!(header.to_lowercase().contains("x-opencode-session: sag-wiki"), "{header}");
                     let length=header.lines().find_map(|line|line.to_lowercase().strip_prefix("content-length: ").and_then(|n|n.parse::<usize>().ok())).unwrap();
                     if bytes.len()>=end+4+length { break serde_json::from_slice(&bytes[end+4..end+4+length]).unwrap(); }
                 }
@@ -332,6 +356,7 @@ mod tests {
             end_line: 1,
             source_ranges: vec![(1, 1)],
             source_spans: vec![],
+            figures: vec![],
             bm25: 0.,
             score: 1.,
             order: 0,

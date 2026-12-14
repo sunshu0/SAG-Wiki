@@ -136,6 +136,12 @@ HTTP 问答默认在系统提示词中追加 Powerfully 智能投研助手的身
 
 SAG 为每次请求传递 Key 和请求 `scope` 允许的实际目录或单文件。受限请求只能借助 stdio 读图服务。流式回答返回工具名称、安全摘要、完成状态及可用的耗时，并每隔 15 秒空闲时发送心跳。
 
+## 文档分页
+
+向 `POST /v1/file` 发送 JSON，提供已索引文档的服务端绝对路径 `path`。可以用问答引用返回的路径。读取范围由当前 API Key 决定，转换文档可以用原文件路径读取已索引的文本。
+
+`start_line` 从 1 开始，默认 1。`max_lines` 为 1–400，默认 400。响应返回 `lines`、`start_line`、`end_line`、`total_lines` 和 `next_start_line`。用 `has_more` 和 `next_start_line` 继续分页。每页最多 256 KiB 文本，触发字节上限时 `truncated_by_bytes` 为 `true`。
+
 ## 文件夹
 
 <ApiEndpoint method="GET" path="/v1/folders" />

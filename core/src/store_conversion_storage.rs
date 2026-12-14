@@ -190,9 +190,8 @@ impl Store {
     }
 
     pub(crate) fn conversion_source(&self, output: &Path) -> Result<Option<PathBuf>> {
-        if !crate::docling::in_output(output) {
-            return Ok(None);
-        }
+        // Converted output can live in app data or a custom directory, so the
+        // conversions table decides; a path shape alone would hide those modes.
         Ok(self
             .connection()
             .query_row(
@@ -205,6 +204,62 @@ impl Store {
     }
 
     pub(crate) fn authorize_image(&self, path: &Path) -> Result<PathBuf> {
+        // Chat attachments live under the app data directory, not a library root.
+        if let Ok(canonical) = path.canonicalize() {
+            if canonical.starts_with(self.attachment_directory()) && canonical.is_file() {
+                return Ok(canonical);
+            }
+        }
+        if path
+            .components()
+            .any(|part| part.as_os_str() == ".sag-figures")
+        {
+            if let Ok(canonical) = path.canonicalize() {
+                let canonical_path = canonical.as_path();
+                if let Some(assets) = canonical_path
+                    .ancestors()
+                    .find(|part| part.file_name().is_some_and(|name| name == ".sag-figures"))
+                {
+                    if let (Some(parent), Ok(relative)) =
+                        (assets.parent(), canonical_path.strip_prefix(assets))
+                    {
+                        if let Some(name) = relative.components().next() {
+                            // The table usually holds canonical paths, but tolerate
+                            // a row written before the directory was resolved.
+                            let mut outputs = vec![parent.join(name.as_os_str())];
+                            if let Some(original) = path
+                                .ancestors()
+                                .find(|part| {
+                                    part.file_name().is_some_and(|name| name == ".sag-figures")
+                                })
+                                .and_then(|assets| {
+                                    let parent = assets.parent()?;
+                                    let relative = path.strip_prefix(assets).ok()?;
+                                    Some(parent.join(relative.components().next()?.as_os_str()))
+                                })
+                            {
+                                outputs.push(original);
+                            }
+                            for output in outputs {
+                                let source: Option<String> = self
+                                    .connection()
+                                    .query_row(
+                                        "SELECT source FROM conversions WHERE output=? AND valid=1",
+                                        [path_text(&output)?],
+                                        |row| row.get(0),
+                                    )
+                                    .optional()?;
+                                if source.is_some_and(|source| {
+                                    self.authorize(Path::new(&source)).is_ok()
+                                }) {
+                                    return Ok(canonical);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if path
             .components()
             .any(|part| part.as_os_str() == ".sag-mineru-assets")
@@ -250,5 +305,133 @@ impl Store {
             }
         }
         self.authorize(path)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opening_an_index_removes_previously_indexed_private_chat_attachments() {
+        let temp = tempfile::tempdir().unwrap();
+        let data = temp.path().join("data");
+        let private = data.join(sag_protocol::photo::ATTACHMENT_DIRECTORY);
+        std::fs::create_dir_all(&private).unwrap();
+        let catalog = private.join("family.json");
+        std::fs::write(&catalog, r#"{"name":"familyalbum"}"#).unwrap();
+        let old_db = temp.path().join("old/sag.sqlite");
+        let store = Store::open(&old_db).unwrap();
+        let mut settings = store.settings().unwrap();
+        settings.file_types.config = true;
+        store.save_settings(&settings).unwrap();
+        let root = store.add_root(&private).unwrap();
+        store.scan_basic(&root, |_| {}).unwrap();
+        assert_eq!(store.search_files("familyalbum", &[], 10).unwrap().len(), 1);
+        drop(store);
+
+        let db = data.join("sag.sqlite");
+        std::fs::rename(old_db, &db).unwrap();
+        assert!(Store::open_read_only(&db).err().unwrap().to_string().contains("可写"));
+        let store = Store::open(&db).unwrap();
+        assert!(store.search_files("familyalbum", &[], 10).unwrap().is_empty());
+        assert!(store.files().unwrap().is_empty());
+        assert!(store.roots().unwrap().is_empty());
+        assert!(catalog.is_file());
+    }
+    #[test]
+    fn read_only_attachment_check_requires_cleanup_for_converted_private_sources() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let live = root.join("live");
+        let private = live.join(sag_protocol::photo::ATTACHMENT_DIRECTORY);
+        fs::create_dir_all(&private).unwrap();
+        let source = private.join("photo.jpg");
+        fs::write(&source, b"stored photo").unwrap();
+        let old_db = root.join("old/sag.sqlite");
+        let old = Store::open(&old_db).unwrap();
+        let registered = old.add_root(&root).unwrap();
+        let output = crate::docling::output_path(&root, &source).unwrap();
+        fs::create_dir_all(output.parent().unwrap()).unwrap();
+        fs::write(&output, "old image description").unwrap();
+        old.connection().execute(
+            "INSERT INTO conversions(source,root,source_hash,output,output_hash,valid) VALUES(?1,?2,'hash',?3,'hash',1)",
+            params![path_text(&source).unwrap(), registered, path_text(&output).unwrap()],
+        ).unwrap();
+        drop(old);
+        let db = live.join("sag.sqlite");
+        fs::rename(old_db, &db).unwrap();
+        assert!(Store::open_read_only(&db).err().unwrap().to_string().contains("可写"));
+        let writer = Store::open(&db).unwrap();
+        assert!(writer.conversion_source(&output).unwrap().is_none());
+        assert!(output.is_file());
+        let reader = Store::open_read_only(&db).unwrap();
+        assert!(reader.document(&output).is_err());
+        assert!(reader.entries(output.parent().unwrap(), true).unwrap().is_empty());
+    }
+
+    #[test]
+    fn chat_attachments_are_authorized_for_display() {
+        let directory = tempfile::tempdir().unwrap();
+        let data = directory.path().join("data");
+        let chat = data.join("chat-images");
+        std::fs::create_dir_all(&chat).unwrap();
+        let image = chat.join("0123456789abcdef0123456789abcdef.preview.jpg");
+        std::fs::write(&image, b"preview").unwrap();
+        let store = Store::open(&data.join("sag.sqlite")).unwrap();
+        assert_eq!(
+            store.authorize_image(&image).unwrap(),
+            image.canonicalize().unwrap()
+        );
+        assert!(store
+            .authorize_image(&directory.path().join("outside.jpg"))
+            .is_err());
+    }
+
+    #[test]
+    fn figures_beside_app_data_conversions_are_authorized_and_attached() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("library");
+        fs::create_dir_all(&root).unwrap();
+        let data = directory.path().join("data");
+        let store = Store::open(&data.join("sag.sqlite")).unwrap();
+        let root_id = store.add_root(&root).unwrap();
+        let source = root.join("report.pdf");
+        fs::write(&source, b"pdf").unwrap();
+        let output = data.join("converted").join("report.pdf.md");
+        fs::create_dir_all(output.parent().unwrap()).unwrap();
+        let collector = crate::figures::FigureCollector::new(&output).unwrap();
+        let id = collector
+            .add_bytes(&crate::figures::test_png(300, 200, 1), "png", "图", Some(2))
+            .unwrap()
+            .unwrap();
+        fs::write(
+            &output,
+            collector
+                .finalize(&format!("line one\n<!--sag-figure:{id}-->\n"))
+                .unwrap(),
+        )
+        .unwrap();
+        crate::figures::publish(&output).unwrap();
+        store
+            .connection()
+            .execute(
+                "INSERT INTO conversions(source,root,source_hash,output,output_hash,valid) VALUES(?1,?2,'h',?3,'h',1)",
+                params![path_text(&source).unwrap(), root_id, path_text(&output).unwrap()],
+            )
+            .unwrap();
+        let mut candidate = Candidate {
+            id: 1, document_id: 1, path: path_text(&output).unwrap(), source_path: None,
+            title: "report.pdf.md".into(), heading: String::new(), content: String::new(),
+            start_line: 1, end_line: 2, source_ranges: vec![(1, 2)], source_spans: vec![],
+            figures: vec![], bm25: 0., score: 1., previous_score: None, table_row: false,
+            order: 0, hash: String::new(),
+        };
+        store.attach_figures(&mut candidate);
+        assert_eq!(candidate.figures.len(), 1);
+        assert_eq!(candidate.figures[0].caption, "图");
+        assert!(store
+            .authorize_image(Path::new(&candidate.figures[0].path))
+            .is_ok());
     }
 }

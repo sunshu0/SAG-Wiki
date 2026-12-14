@@ -33,10 +33,11 @@ fn folded(text: &str) -> String {
     result.nfkc().collect()
 }
 
+static WORDS: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"[\p{L}\p{N}]+").unwrap());
+
 fn words(text: &str) -> Vec<String> {
     // Match the reference's letter/number tokens; combining marks split words.
-    static WORDS: std::sync::LazyLock<regex::Regex> =
-        std::sync::LazyLock::new(|| regex::Regex::new(r"[\p{L}\p{N}]+").unwrap());
     let folded: String = text.case_fold().collect();
     WORDS
         .find_iter(&folded)
@@ -59,26 +60,40 @@ pub(crate) struct VocabularyBuilder {
 }
 impl VocabularyBuilder {
     pub(crate) fn new(limit: usize) -> Self { Self { terms: HashSet::new(), bytes: 0, limit } }
+    fn record(&mut self, term: &str) -> Result<(), crate::text::ResourceLimit> {
+        if !self.terms.contains(term) {
+            let cost = 64usize.saturating_add(term.len().saturating_mul(2));
+            self.bytes = self.bytes.checked_add(cost).filter(|total| *total <= self.limit)
+                .ok_or_else(|| crate::text::ResourceLimit::Preparation("唯一词表超过单文件准备预算".into()))?;
+            self.terms.insert(term.to_owned());
+        }
+        Ok(())
+    }
+
     pub(crate) fn extend(&mut self, content: &str) -> Result<(), crate::text::ResourceLimit> {
         static LETTER_NUMBER: std::sync::LazyLock<regex::Regex> =
             std::sync::LazyLock::new(|| regex::Regex::new(r"^[\p{L}\p{N}]$").unwrap());
         let mut word = String::new();
         let mut encoded = [0; 4];
+        // Folding can create separators or turn a combining mark into a letter.
         for ch in content.case_fold().chain(std::iter::once(' ')) {
             if ch.is_ascii_alphanumeric() || !ch.is_ascii() && LETTER_NUMBER.is_match(ch.encode_utf8(&mut encoded)) {
                 if word.len() + ch.len_utf8() > self.limit {
-                    return Err(crate::text::ResourceLimit("单个词超过词表预算".into()));
+                    return Err(crate::text::ResourceLimit::Preparation("单个词超过词表预算".into()));
                 }
                 word.push(ch);
             } else if !word.is_empty() {
-                if !self.terms.contains(&word) {
-                    // Include String/hash-table allocation overhead and growth slack.
-                    let bytes = 64usize.saturating_add(word.len().saturating_mul(2));
-                    self.bytes = self.bytes.checked_add(bytes).filter(|bytes| *bytes <= self.limit)
-                        .ok_or_else(|| crate::text::ResourceLimit("唯一词表超过单文件准备预算".into()))?;
-                    self.terms.insert(word.clone());
-                }
+                self.record(&word)?;
                 word.clear();
+            }
+        }
+        // Identifier boundaries require the original casing. Add their terms separately.
+        for matched in WORDS.find_iter(content) {
+            let raw = matched.as_str();
+            if !raw.chars().any(|ch| ch.is_uppercase() || ch.is_ascii_digit()) { continue; }
+            if raw.len() > self.limit { return Err(crate::text::ResourceLimit::Preparation("单个词超过词表预算".into())); }
+            for part in crate::text::split_camel_parts(raw) {
+                for term in words(&part) { self.record(&term)?; }
             }
         }
         Ok(())
@@ -87,34 +102,30 @@ impl VocabularyBuilder {
 }
 
 pub struct Corpus {
-    aliases: HashMap<String, String>,
-    names: Option<Regex>,
-    titles: HashSet<String>,
+    index: TitleIndex,
     idf: HashMap<String, f64>,
 }
 
-impl Corpus {
-    pub fn new(documents: &[(String, String)]) -> Result<Self> {
-        Self::from_vocabulary(documents.iter().map(|(title, content)| {
-            (title.clone(), vocabulary(content))
-        }).collect())
+/// Query repair and expansion need only file names, never body frequencies.
+pub(crate) struct TitleIndex {
+    aliases: HashMap<String, String>,
+    names: Option<Regex>,
+    titles: HashSet<String>,
+}
+
+impl TitleIndex {
+    pub(crate) fn terms(title: &str) -> String {
+        let terms = tokenize(title);
+        if terms.len() >= 2 { terms.join(" ") } else { String::new() }
     }
 
-    pub(crate) fn from_vocabulary(documents: Vec<(String, HashSet<String>)>) -> Result<Self> {
-        let n = documents.len() as f64;
+    pub(crate) fn new(documents: impl IntoIterator<Item = (String, String)>) -> Result<Self> {
         let mut names: HashMap<String, HashSet<String>> = HashMap::new();
         let mut titles = HashSet::new();
-        let mut frequencies = HashMap::<String, usize>::new();
         for (title, terms) in documents {
             let name = title.nfkc().case_fold().collect::<String>();
             names.entry(folded(&name)).or_default().insert(name);
-            let title_terms = tokenize(&title);
-            if title_terms.len() >= 2 {
-                titles.insert(title_terms.join(" "));
-            }
-            for word in terms {
-                *frequencies.entry(word).or_default() += 1;
-            }
+            if !terms.is_empty() { titles.insert(terms); }
         }
         let aliases: HashMap<_, _> = names
             .into_iter()
@@ -139,16 +150,7 @@ impl Corpus {
                     .join("|")
             ))?)
         };
-        let idf = frequencies
-            .into_iter()
-            .map(|(term, df)| (term, ((1. + n) / (1. + df as f64)).ln() + 1.))
-            .collect();
-        Ok(Self {
-            aliases,
-            names: pattern,
-            titles,
-            idf,
-        })
+        Ok(Self { aliases, names: pattern, titles })
     }
 
     pub fn repair(&self, text: &str, has_hits: impl Fn(&str) -> Result<bool>) -> Result<String> {
@@ -171,17 +173,6 @@ impl Corpus {
         }
         result.push_str(&text[end..]);
         Ok(result)
-    }
-
-    pub fn resolve_terms(
-        &self,
-        store: &Store,
-        terms: &mut [Term],
-        scope: &[String],
-        references: &[String],
-        excluded: &[i64],
-    ) -> Result<()> {
-        self.resolve_terms_in_scope(store, terms, crate::store::SearchScope::Paths(scope), references, excluded)
     }
 
     pub(crate) fn resolve_terms_in_scope(
@@ -223,6 +214,47 @@ impl Corpus {
             }
         }
         Ok(())
+    }
+}
+
+impl Corpus {
+    pub fn new(documents: &[(String, String)]) -> Result<Self> {
+        Self::from_vocabulary(documents.iter().map(|(title, content)| {
+            (title.clone(), vocabulary(content))
+        }).collect())
+    }
+
+    pub(crate) fn from_vocabulary(documents: Vec<(String, HashSet<String>)>) -> Result<Self> {
+        let n = documents.len() as f64;
+        let index = TitleIndex::new(documents.iter().map(|(title, _)| {
+            (title.clone(), TitleIndex::terms(title))
+        }))?;
+        let mut frequencies = HashMap::<String, usize>::new();
+        for (_, terms) in documents {
+            for word in terms {
+                *frequencies.entry(word).or_default() += 1;
+            }
+        }
+        let idf = frequencies
+            .into_iter()
+            .map(|(term, df)| (term, ((1. + n) / (1. + df as f64)).ln() + 1.))
+            .collect();
+        Ok(Self { index, idf })
+    }
+
+    pub fn repair(&self, text: &str, has_hits: impl Fn(&str) -> Result<bool>) -> Result<String> {
+        self.index.repair(text, has_hits)
+    }
+
+    pub fn resolve_terms(
+        &self,
+        store: &Store,
+        terms: &mut [Term],
+        scope: &[String],
+        references: &[String],
+        excluded: &[i64],
+    ) -> Result<()> {
+        self.index.resolve_terms_in_scope(store, terms, crate::store::SearchScope::Paths(scope), references, excluded)
     }
 
     pub fn diversify(&self, candidates: &mut Vec<Candidate>) {
@@ -326,6 +358,14 @@ mod tests {
         }
     }
     #[test]
+    fn streamed_vocabulary_adds_identifier_terms_without_losing_full_words() {
+        let terms = vocabulary("HTTPServer getUserID İ");
+        for term in ["httpserver", "http", "server", "getuserid", "get", "user", "id", "i"] {
+            assert!(terms.contains(term), "missing {term}");
+        }
+    }
+
+    #[test]
     fn unresolved_expansion_terms_preserve_connected_tokens() {
         let dir=tempfile::tempdir().unwrap();
         let store=Store::open(&dir.path().join("empty.sqlite")).unwrap();
@@ -349,10 +389,10 @@ mod tests {
     fn recorded_final_rankings_match_python_v10() {
         let cases: serde_json::Value = serde_json::from_str(include_str!("../../tests/sag2_v10_dpp.json")).unwrap();
         for case in cases.as_array().unwrap() {
-            let corpus = Corpus { aliases: HashMap::new(), names: None, titles: HashSet::new(), idf: serde_json::from_value(case["idf"].clone()).unwrap() };
+            let corpus = Corpus { index: TitleIndex::new([]).unwrap(), idf: serde_json::from_value(case["idf"].clone()).unwrap() };
             let mut candidates: Vec<Candidate> = case["candidates"].as_array().unwrap().iter().map(|c| Candidate {
                 id:c["id"].as_i64().unwrap(), document_id:0, path:String::new(), source_path: None, title:String::new(), heading:String::new(), content:c["content"].as_str().unwrap().into(),
-                start_line:1,end_line:1,source_ranges:vec![],source_spans:vec![],bm25:0.,score:c["score"].as_f64().unwrap(),previous_score:None, table_row: false,order:0,hash:String::new(),
+                start_line:1,end_line:1,source_ranges:vec![],source_spans:vec![],figures: vec![],bm25:0.,score:c["score"].as_f64().unwrap(),previous_score:None,table_row: false,order:0,hash:String::new(),
             }).collect();
             corpus.diversify(&mut candidates);
             assert_eq!(serde_json::json!(candidates.iter().map(|c| c.id).collect::<Vec<_>>()),case["expected_ids"],"question {}",case["question_index"]);

@@ -25,7 +25,13 @@
 
 https://github.com/user-attachments/assets/082b64d1-a9d1-4697-a0e4-3ba24397da94
 
-PDF 基礎文字建立索引後即可搜尋，OCR 與表格辨識仍會在背景執行。本機 Office、RTF 等文件可獨立建立基礎索引，PDF 分段沿用已載入的模型。各版本變更見[更新記錄](CHANGELOG.md)，使用方法見[文件網站](docs-site/README.md)。下方下載入口指向已發布的最新正式版。
+## 1.0.0 更新 · 探索世界，分享自己
+
+- **發佈網站** — 將 Markdown 資料夾發佈為網站和 RSS，也可以只發佈 RSS。支援三種網站佈景主題、密碼保護和每小時自動同步。
+- **訂閱內容** — 文章和圖片會自動儲存到本機，方便離線閱讀、搜尋和 AI 問答。
+- **探索新知** — 依分類瀏覽網站，查看近期資訊，訂閱感興趣的內容。
+
+[探索 sag.wiki →](https://sag.wiki/)
 
 ## 目錄
 
@@ -126,7 +132,7 @@ SAG-Wiki 本身免費且開放原始碼，外部服務是否收費及費用以�
 
 基礎文字建立索引後即可搜尋。混合內容或掃描版 PDF 會在背景繼續進行 OCR 和表格辨識。檔案清單會顯示基礎文字是否可搜尋，以及後續處理是等待中、進行中或失敗。即使後續處理失敗，已建立索引的文字仍可搜尋。純掃描件須等文字辨識和索引完成後才能搜尋。若需要查遍整份文件，請等待處理完成並核對原文。快速搜尋可直接在本機使用。在「設定 → 模型設定」設定決策模型後，即可使用深入語意搜尋。
 
-使用相容 Jev 協定的本機決策模型時，選擇「自訂」，填寫服務提供的模型名稱及基礎網址（如 `http://127.0.0.1:8000/v1`），或完整的 `/systemone`、`/decisions` 端點網址。服務不要求 API Key 時，將「決策模型鑑權方式」設為「不必鑑權」。此模式不傳送驗證標頭，並移除已儲存的決策模型金鑰。服務必須支援 Jev 的 `state`、`questions` 與 `answers.*.noul` 協定。CLI 可執行 `sag config --url http://127.0.0.1:8000/v1 --model YOUR_MODEL --auth none`。切回需要金鑰的服務時使用 `--auth bearer --key-stdin`，並輸入該服務的金鑰。
+使用本機決策模型時，選擇「自訂」，填寫服務提供的模型名稱及基礎網址（如 `http://127.0.0.1:8000/v1`），或完整的 `/systemone`、`/decisions` 端點網址。服務不要求 API Key 時，將「決策模型鑑權方式」設為「不必鑑權」。此模式不傳送驗證標頭，並移除已儲存的決策模型金鑰。以 `/v1/decisions` 結尾的端點使用 Luna Decisions 協定，透過 `input` 接收輸入，並在每個答案中傳回 `probability`。其他本機決策端點使用 Jev 的 `state`、`questions` 與 `answers.*.noul` 協定。CLI 可執行 `sag config --url http://127.0.0.1:8000/v1 --model YOUR_MODEL --auth none`。切回需要金鑰的服務時使用 `--auth bearer --key-stdin`，並輸入該服務的金鑰。
 
 <p align="center">
   <img src="docs/assets/readme/product-search-cn.png" alt="搜尋結果與對應原文，以醒目標示呈現相符的位置" width="940" />
