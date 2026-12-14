@@ -1,5 +1,5 @@
 //! Read bounded pages from an authorized, indexed document.
-use super::{ApiError, KeyScope, Service, Store};
+use crate::{http_api::{ApiError, KeyScope}, service::Service, store::Store};
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use encoding_rs::{DecoderResult, Encoding, UTF_8};
 use http_body_util::{BodyExt, Limited};
@@ -89,7 +89,7 @@ fn internal() -> ApiError {
     ApiError::internal("无法查询文档索引")
 }
 
-pub(super) async fn handle(
+pub(crate) async fn handle(
     request: Request<Incoming>,
     service: Arc<Service>,
     access: KeyScope,

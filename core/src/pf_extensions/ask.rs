@@ -1,20 +1,19 @@
 //! Public v1 contract. Existing fields and their meaning are stable; add fields only.
-use super::{access::KeyScope, ApiError, Incoming, Request, StatusCode, Store};
+use super::scope::ToolScope;
+use crate::http_api::{response, ApiError, HttpResponse, KeyScope};
 use crate::{
     models,
     service::Service,
-    types::{Candidate, Message, Progress, ReasoningEffort, ToolCallRecord},
+    types::{Message, Progress, ReasoningEffort, ToolCallRecord},
 };
-use anyhow::{anyhow, ensure, Result};
+use anyhow::Result;
 use http_body_util::{BodyExt, Limited, StreamBody};
-use hyper::body::{Bytes, Frame};
+use hyper::{body::{Bytes, Frame, Incoming}, Request, StatusCode};
 use sag_protocol::Query;
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
     convert::Infallible,
-    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -218,515 +217,6 @@ fn clip(text: &str, max: usize) -> String {
     }
 }
 
-pub(crate) struct WalkEntry {
-    pub(crate) path: PathBuf,
-    pub(crate) base: PathBuf,
-    /// The indexed file for file entries; None for directories.
-    pub(crate) read: Option<PathBuf>,
-}
-
-/// The display filters of the native walk, applied to names only.
-pub(crate) struct WalkFilter<'a> {
-    pub(crate) show_hidden: bool,
-    pub(crate) excluded_names: &'a [String],
-    pub(crate) excluded_directories: &'a [String],
-}
-
-impl WalkFilter<'_> {
-    fn allows(&self, root: &Path, relative: &Path) -> bool {
-        let path = root.join(relative);
-        if self
-            .excluded_directories
-            .iter()
-            .any(|directory| path.starts_with(directory))
-        {
-            return false;
-        }
-        let count = relative.components().count();
-        relative.components().enumerate().all(|(index, part)| {
-            let name = part.as_os_str();
-            let directory = index + 1 < count;
-            (self.show_hidden || !name.to_string_lossy().starts_with('.'))
-                && !(directory
-                    && self
-                        .excluded_names
-                        .iter()
-                        .any(|excluded| name == excluded.as_str()))
-        })
-    }
-}
-
-/// Tool errors shown to the model in API mode. Filesystem, ignore-rule and
-/// database diagnostics may carry unrelated paths or rule text, so they are
-/// replaced by one message without either.
-pub(crate) fn tool_error(error: &anyhow::Error) -> String {
-    let diagnostic = error.chain().any(|cause| {
-        cause.is::<std::io::Error>()
-            || cause.is::<walkdir::Error>()
-            || cause.is::<ignore::Error>()
-            || cause.is::<rusqlite::Error>()
-    });
-    if diagnostic {
-        "无法读取授权范围内的文件，请稍后重试".into()
-    } else {
-        format!("{error:#}")
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct ToolScope {
-    access: KeyScope,
-    exact: Option<Arc<ExactScope>>,
-}
-
-struct ExactScope {
-    /// Indexed document path -> its source.
-    files: BTreeMap<PathBuf, Source>,
-    /// Displayed (source) path -> indexed document path, sorted for prefix walks.
-    display: BTreeMap<PathBuf, PathBuf>,
-    roots: Vec<PathBuf>,
-    selection: Vec<Selection>,
-}
-
-struct Source {
-    indexed: PathBuf,
-    /// Resolved only when a requested directory must also bound the real path.
-    canonical: Option<PathBuf>,
-}
-
-enum Selection {
-    Directory {
-        indexed: PathBuf,
-        canonical: PathBuf,
-    },
-    File(PathBuf),
-}
-
-impl Selection {
-    fn path(&self) -> &Path {
-        match self {
-            Self::Directory { indexed, .. } | Self::File(indexed) => indexed,
-        }
-    }
-
-    fn matches(&self, file: &Path, source: &Source) -> bool {
-        match self {
-            Self::Directory { indexed, canonical } => {
-                source.indexed.starts_with(indexed)
-                    && source
-                        .canonical
-                        .as_ref()
-                        .is_none_or(|actual| actual.starts_with(canonical))
-            }
-            Self::File(path) => file == path || source.indexed == *path,
-        }
-    }
-}
-
-fn scope_denied() -> ApiError {
-    ApiError::new(StatusCode::FORBIDDEN, "path_not_allowed", denied())
-}
-
-fn denied() -> anyhow::Error {
-    anyhow!("该路径不在 API Key 允许的索引范围内")
-}
-
-impl ToolScope {
-    pub(super) fn new(
-        access: KeyScope,
-        store: &Store,
-        requested: &[String],
-    ) -> Result<Self, ApiError> {
-        let grants = access.validate(store)?;
-        let unrestricted = grants.is_none();
-        if unrestricted && requested.is_empty() {
-            return Ok(Self {
-                access,
-                exact: None,
-            });
-        }
-        // One metadata query supplies every document's source; restricted Keys reuse
-        // the exact set /v1/search verified, so no file is checked twice here.
-        let mut sources: std::collections::HashMap<String, Option<String>> = store
-            .files()
-            .map_err(|_| ask_failed())?
-            .into_iter()
-            .map(|file| (file.path, file.source_path))
-            .collect();
-        let (paths, verified) = if unrestricted {
-            (sources.keys().cloned().collect::<Vec<_>>(), false)
-        } else {
-            (access.search_scope(store, &[], &[])?.0, true)
-        };
-        let mut exact = ExactScope {
-            files: BTreeMap::new(),
-            display: BTreeMap::new(),
-            roots: grants
-                .unwrap_or_default()
-                .into_iter()
-                .map(PathBuf::from)
-                .collect(),
-            selection: vec![],
-        };
-        for path in paths {
-            let source = sources
-                .remove(&path)
-                .flatten()
-                .unwrap_or_else(|| path.clone());
-            exact.files.insert(
-                PathBuf::from(path),
-                Source {
-                    indexed: PathBuf::from(source),
-                    canonical: None,
-                },
-            );
-        }
-        let selection = requested
-            .iter()
-            .map(|path| exact.select(&access, store, path))
-            .collect::<Result<Vec<_>, _>>()?;
-        // Prune by the requested paths first; only the remaining files touch the disk.
-        if !selection.is_empty() {
-            exact
-                .files
-                .retain(|path, source| selection.iter().any(|item| item.matches(path, source)));
-        }
-        let bound_by_directory = selection
-            .iter()
-            .any(|item| matches!(item, Selection::Directory { .. }));
-        exact.files.retain(|path, source| {
-            if !verified
-                && !(path.is_file() && store.indexed_path(path).ok().as_deref() == Some(path))
-            {
-                return false;
-            }
-            if bound_by_directory {
-                let Ok(actual) = store.authorize(&source.indexed) else {
-                    return false;
-                };
-                source.canonical = Some(actual);
-                return selection.iter().any(|item| item.matches(path, source));
-            }
-            true
-        });
-        exact.selection = selection;
-        exact.display = exact
-            .files
-            .iter()
-            .map(|(output, source)| (source.indexed.clone(), output.clone()))
-            .collect();
-        access.validate(store)?;
-        Ok(Self {
-            access,
-            exact: Some(Arc::new(exact)),
-        })
-    }
-
-    /// Real file or directory paths safe to delegate to the per-request vision process.
-    pub(crate) fn vision_paths(&self, store: &Store) -> Result<Option<Vec<String>>> {
-        let Some(exact) = &self.exact else {
-            return Ok(None);
-        };
-        self.validate_call(exact, store)?;
-        if exact.files.is_empty() {
-            return Ok(Some(Vec::new()));
-        }
-        let mut paths = if exact.selection.is_empty() {
-            exact.roots.iter().map(|root| store.authorize(root)).collect::<Result<Vec<_>>>()?
-        } else {
-            exact.selection.iter().map(|item| match item {
-                Selection::Directory { canonical, .. } => Ok(canonical.clone()),
-                Selection::File(path) => {
-                    let indexed = exact.display.get(path).unwrap_or(path);
-                    self.check_member(exact, store, indexed)?;
-                    store.authorize(path)
-                }
-            }).collect::<Result<Vec<_>>>()?
-        };
-        paths.sort();
-        let mut minimal = Vec::new();
-        for path in paths {
-            if !minimal.iter().any(|parent| path.starts_with(parent)) {
-                minimal.push(path);
-            }
-        }
-        let mut paths = Vec::new();
-        for path in minimal {
-            let path = crate::store::path_text(&path)?;
-            let path = if cfg!(windows) {
-                if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
-                    format!(r"\\{unc}")
-                } else {
-                    path.strip_prefix(r"\\?\").unwrap_or(&path).to_owned()
-                }
-            } else {
-                path
-            };
-            paths.push(path);
-        }
-        Ok(Some(paths))
-    }
-
-    // None means an unrestricted Key. An empty exact set grants no documents.
-    pub(crate) fn files(
-        &self,
-        store: &Store,
-        requested: Option<&str>,
-    ) -> Result<Option<Vec<String>>> {
-        let Some(exact) = &self.exact else {
-            return Ok(None);
-        };
-        self.access.validate(store).map_err(|_| denied())?;
-        exact.validate_directories(store)?;
-        let selection = requested
-            .map(|path| exact.select(&self.access, store, path))
-            .transpose()
-            .map_err(|_| denied())?;
-        let files = exact
-            .files
-            .iter()
-            .filter(|(file, source)| {
-                selection
-                    .as_ref()
-                    .is_none_or(|item| item.matches(file, source))
-            })
-            .map(|(file, _)| crate::store::path_text(file))
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Some(files))
-    }
-
-    pub(crate) fn check_file(&self, store: &Store, path: &Path) -> Result<()> {
-        let Some(exact) = &self.exact else {
-            return Ok(());
-        };
-        exact.files.get(path).ok_or_else(denied)?;
-        self.validate_call(exact, store)?;
-        self.check_member(exact, store, path)
-    }
-
-    /// Key grants and selected directories, checked once per tool call.
-    fn validate_call(&self, exact: &ExactScope, store: &Store) -> Result<()> {
-        self.access.validate(store).map_err(|_| denied())?;
-        exact.validate_directories(store)
-    }
-
-    /// The indexed file is still the same member of the exact set: same index
-    /// identity, same source, and its real path is inside the grant (and inside
-    /// a requested directory when one bounds it).
-    fn check_member(&self, exact: &ExactScope, store: &Store, path: &Path) -> Result<()> {
-        let expected = exact.files.get(path).ok_or_else(denied)?;
-        ensure!(
-            path.is_file()
-                && store
-                    .indexed_path(path)
-                    .is_ok_and(|current| current == path),
-            denied()
-        );
-        let source = store.conversion_source(path).map_err(|_| denied())?;
-        let source = source.as_deref().unwrap_or(path);
-        ensure!(source == expected.indexed, denied());
-        // A requested directory also bounds the real path; otherwise the Key's
-        // grant check below resolves the path once.
-        if let Some(known) = &expected.canonical {
-            ensure!(
-                store.authorize(source).is_ok_and(|actual| actual == *known),
-                denied()
-            );
-        }
-        self.access
-            .check_document(store, source)
-            .map_err(|_| denied())
-    }
-
-    /// Check for one entry the walk is about to return or read. The walk already
-    /// ran `validate_call` for this tool call.
-    pub(crate) fn check_entry(&self, store: &Store, path: &Path, directory: bool) -> Result<()> {
-        let Some(exact) = &self.exact else {
-            return Ok(());
-        };
-        if !directory {
-            let read = exact.display.get(path).ok_or_else(denied)?;
-            return self.check_member(exact, store, read);
-        }
-        self.access
-            .check_document(store, path)
-            .map_err(|_| denied())?;
-        ensure!(
-            store
-                .indexed_path(path)
-                .is_ok_and(|indexed| indexed == path),
-            denied()
-        );
-        Ok(())
-    }
-
-    pub(crate) fn walk_roots(
-        &self,
-        store: &Store,
-        requested: Option<&str>,
-    ) -> Result<Option<Vec<PathBuf>>> {
-        let Some(exact) = &self.exact else {
-            return Ok(None);
-        };
-        self.access.validate(store).map_err(|_| denied())?;
-        exact.validate_directories(store)?;
-        if let Some(path) = requested {
-            let selection = exact
-                .select(&self.access, store, path)
-                .map_err(|_| denied())?;
-            return Ok(Some(vec![selection.path().into()]));
-        }
-        let mut paths = if exact.selection.is_empty() {
-            exact.roots.clone()
-        } else {
-            exact
-                .selection
-                .iter()
-                .map(|item| item.path().to_owned())
-                .collect()
-        };
-        paths.sort();
-        let mut roots: Vec<PathBuf> = vec![];
-        for path in paths {
-            if !roots.iter().any(|root| path.starts_with(root)) {
-                roots.push(path);
-            }
-        }
-        Ok(Some(roots))
-    }
-
-    /// Exact-scope replacement for the filesystem walk used by list and grep.
-    /// Entries come only from the granted files and their parent directories, so
-    /// unrelated entries and project ignore files are never read. Display paths
-    /// are source paths (hierarchy and glob); `read` is the indexed document.
-    pub(crate) fn walk_entries(
-        &self,
-        store: &Store,
-        roots: &[PathBuf],
-        recursive: bool,
-        filter: &WalkFilter<'_>,
-        cancelled: &dyn Fn() -> bool,
-    ) -> Result<Option<Vec<WalkEntry>>> {
-        let Some(exact) = &self.exact else {
-            return Ok(None);
-        };
-        self.validate_call(exact, store)?;
-        let mut entries = vec![];
-        for root in roots {
-            let single = match exact.display.get(root) {
-                Some(output) => Some((root.clone(), output.clone())),
-                None => exact
-                    .files
-                    .get(root)
-                    .map(|source| (source.indexed.clone(), root.clone())),
-            };
-            if let Some((display, output)) = single {
-                let base = display.parent().unwrap_or(root).to_owned();
-                entries.push(WalkEntry {
-                    path: display,
-                    base,
-                    read: Some(output),
-                });
-                continue;
-            }
-            let mut found: BTreeMap<PathBuf, Option<PathBuf>> = BTreeMap::new();
-            // Paths order by component, so a root's descendants are one contiguous range.
-            for (count, (display, output)) in exact.display.range(root.clone()..).enumerate() {
-                if count % 1024 == 0 && cancelled() {
-                    anyhow::bail!("已停止");
-                }
-                let Ok(relative) = display.strip_prefix(root) else {
-                    break;
-                };
-                if !filter.allows(root, relative) {
-                    continue;
-                }
-                let mut parts = relative.components();
-                let first = root.join(parts.next().ok_or_else(denied)?);
-                if !recursive {
-                    let file = parts.next().is_none();
-                    found.insert(first, file.then(|| output.clone()));
-                    continue;
-                }
-                for ancestor in display.ancestors().skip(1) {
-                    if ancestor == root.as_path() {
-                        break;
-                    }
-                    found.entry(ancestor.to_owned()).or_insert(None);
-                }
-                found.insert(display.clone(), Some(output.clone()));
-            }
-            entries.extend(found.into_iter().map(|(path, read)| WalkEntry {
-                path,
-                base: root.clone(),
-                read,
-            }));
-        }
-        Ok(Some(entries))
-    }
-
-    /// The indexed document bound to a displayed path: its converted output, the
-    /// file itself when it is in the exact set, or None for anything else
-    /// (for example a synthesized directory that was replaced by a file).
-    pub(crate) fn read_path(&self, path: &Path) -> Option<PathBuf> {
-        let Some(exact) = &self.exact else {
-            return Some(path.to_owned());
-        };
-        exact.display.get(path).cloned()
-    }
-
-    fn check_citation(&self, store: &Store, candidate: &Candidate) -> Result<()> {
-        self.check_file(store, Path::new(&candidate.path))
-    }
-}
-
-impl ExactScope {
-    fn select(&self, access: &KeyScope, store: &Store, value: &str) -> Result<Selection, ApiError> {
-        let path = Path::new(value);
-        if !path.is_absolute() {
-            return Err(scope_denied());
-        }
-        if path.is_dir() {
-            let paths = access
-                .resolve(store, &[value.to_owned()])
-                .map_err(|_| scope_denied())?;
-            let indexed = PathBuf::from(paths.into_iter().next().ok_or_else(scope_denied)?);
-            let canonical = indexed.canonicalize().map_err(|_| scope_denied())?;
-            if !self.selection.is_empty()
-                && !self.selection.iter().any(|item| {
-                    matches!(item, Selection::Directory { indexed: parent, canonical: actual }
-                    if indexed.starts_with(parent) && canonical.starts_with(actual))
-                })
-            {
-                return Err(scope_denied());
-            }
-            return Ok(Selection::Directory { indexed, canonical });
-        }
-        let path = store.indexed_path(path).map_err(|_| scope_denied())?;
-        if self.files.contains_key(&path)
-            || self.files.values().any(|source| source.indexed == path)
-        {
-            return Ok(Selection::File(path));
-        }
-        Err(scope_denied())
-    }
-
-    fn validate_directories(&self, store: &Store) -> Result<()> {
-        for item in &self.selection {
-            if let Selection::Directory { indexed, canonical } = item {
-                ensure!(
-                    indexed.is_dir()
-                        && store
-                            .authorize(indexed)
-                            .is_ok_and(|path| path == *canonical),
-                    denied()
-                );
-            }
-        }
-        Ok(())
-    }
-}
-
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AskRequest {
@@ -840,7 +330,7 @@ fn parse_timeout(configured: Option<&str>) -> Duration {
     )
 }
 
-pub(super) fn concurrency_limit() -> usize {
+pub(crate) fn concurrency_limit() -> usize {
     std::env::var("SAG_ASK_MAX_CONCURRENT")
         .ok()
         .and_then(|value| value.parse::<usize>().ok())
@@ -871,7 +361,7 @@ fn knowledge_tools_not_configured() -> ApiError {
 }
 
 /// `GET /v1/ask`: the authenticated probe. `POST` is served by [`handle_post`].
-pub(super) async fn handle(
+pub(crate) async fn handle(
     request: Request<Incoming>,
     service: Arc<Service>,
     access: KeyScope,
@@ -896,11 +386,11 @@ pub(super) async fn handle(
 
 /// Cancellation sources a stream must keep watching after the response starts.
 #[derive(Clone)]
-pub(super) struct StreamTokens {
-    pub(super) key: CancellationToken,
-    pub(super) api_enabled: CancellationToken,
-    pub(super) stop: CancellationToken,
-    pub(super) disconnected: CancellationToken,
+pub(crate) struct StreamTokens {
+    pub(crate) key: CancellationToken,
+    pub(crate) api_enabled: CancellationToken,
+    pub(crate) stop: CancellationToken,
+    pub(crate) disconnected: CancellationToken,
 }
 
 fn ask_timeout() -> ApiError {
@@ -910,7 +400,7 @@ fn ask_timeout() -> ApiError {
 /// `POST /v1/ask`. Everything that can fail before the answer starts (format,
 /// limits, configuration, concurrency, scope) is decided first and returned as
 /// JSON; only then does a `stream: true` request switch to server-sent events.
-pub(super) async fn handle_post(
+pub(crate) async fn handle_post(
     request: Request<Incoming>,
     service: Arc<Service>,
     access: KeyScope,
@@ -918,7 +408,7 @@ pub(super) async fn handle_post(
     started: Instant,
     id: &str,
     tokens: StreamTokens,
-) -> Result<super::HttpResponse, ApiError> {
+) -> Result<HttpResponse, ApiError> {
     let _cancel_on_drop = cancel.clone().drop_guard();
     let configured = std::env::var_os("SAG_ASK_TIMEOUT_SECS");
     let configured = configured.as_deref().map(|value| value.to_str().unwrap_or_default());
@@ -940,7 +430,7 @@ pub(super) async fn handle_post(
         .await
         .map_err(|_| ask_timeout())?
         .map_err(|_| ask_failed())??;
-    Ok(super::response(StatusCode::OK, value))
+    Ok(response(StatusCode::OK, value))
 }
 
 struct Prepared {
@@ -1113,7 +603,7 @@ fn spawn_worker(
         if cancel.is_cancelled() {
             return Err(ApiError::stopped());
         }
-        execution.tool_scope.access.validate(&service.store)?;
+        execution.tool_scope.validate(&service.store)?;
         let message = output
             .conversation
             .and_then(|mut c| c.messages.pop())
@@ -1395,7 +885,7 @@ fn stream_answer(
     started: Instant,
     deadline: Instant,
     tokens: StreamTokens,
-) -> super::HttpResponse {
+) -> HttpResponse {
     let converter = EventConverter {
         redaction: prepared.execution.byok.as_ref().map(|byok| StreamRedaction {
             mask: byok.redaction.clone(), answer: String::new(), reasoning: String::new(),
@@ -1413,7 +903,7 @@ fn stream_response(
     tokens: StreamTokens,
     converter: EventConverter,
     spawn: impl FnOnce(ProgressEvents, CancellationToken) -> JoinHandle<Result<Value, ApiError>>,
-) -> super::HttpResponse {
+) -> HttpResponse {
     // The response body owns this token independently of handle_http's guard.
     // Dropping the body cancels the native query even on a half-closed socket.
     let cancel = CancellationToken::new();
@@ -1491,7 +981,7 @@ fn stream_response(
 mod stream_state_tests;
 
 #[cfg(test)]
-pub(super) fn stream_fixture(service: Arc<Service>, deadline: Instant) -> super::HttpResponse {
+pub(crate) fn stream_fixture(service: Arc<Service>, deadline: Instant) -> HttpResponse {
     let input: AskRequest =
         serde_json::from_value(json!({"question":"hello","stream":true})).unwrap();
     let model = service.store.settings().unwrap().answer.model;
@@ -1523,7 +1013,7 @@ pub(super) fn stream_fixture(service: Arc<Service>, deadline: Instant) -> super:
     stream_answer(service, prepared, Instant::now(), deadline, tokens)
 }
 
-fn ask_failed() -> ApiError {
+pub(super) fn ask_failed() -> ApiError {
     ApiError::new(
         StatusCode::BAD_GATEWAY,
         "ask_failed",
@@ -1580,53 +1070,6 @@ fn add_excerpts<'a>(
 mod tests {
     use super::*;
 
-    #[test]
-    fn response_limit_keeps_citation_numbers_and_counts_json_escaping() {
-        let mut response = json!({"answer":"结论 [1]、[2]","citations":[{"n":1},{"n":2}]});
-        let encoded = serde_json::to_vec(&response).unwrap().len();
-        let cap = encoded + 13 + 13 + 1;
-        add_excerpts(&mut response, ["文\"\\\u{01}再长一点", "x"], cap).unwrap();
-        assert_eq!(response["citations"][0]["excerpt"], "文\"\\\u{01}");
-        assert_eq!(response["citations"][1]["n"], 2);
-        assert!(response["citations"][1].get("excerpt").is_none());
-        assert!(serde_json::to_vec(&response).unwrap().len() <= cap);
-    }
-
-    #[test]
-    fn response_limit_rejects_oversize_answer_even_without_excerpts() {
-        let mut response = json!({"answer":"答".repeat(20),"citations":[]});
-        let error = add_excerpts(&mut response, std::iter::empty(), 30).unwrap_err();
-        assert_eq!(error.status, StatusCode::BAD_GATEWAY);
-        assert_eq!(error.code, "ask_response_too_large");
-    }
-
-    #[test]
-    fn tool_errors_hide_filesystem_and_ignore_diagnostics() {
-        use anyhow::Context;
-        let io: Result<()> =
-            Err(std::io::Error::other("denied")).context(r"无法列出目录：C:\secret\outside");
-        let message = tool_error(&io.unwrap_err());
-        assert!(
-            !message.contains("secret") && !message.contains("denied"),
-            "{message}"
-        );
-        let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join(".gitignore"),
-            "ruletextsecret{a,b\nruletextsecret[z-a]\n",
-        )
-        .unwrap();
-        let mut matcher = crate::ignore_rules::matcher(dir.path());
-        let rule = crate::ignore_rules::is_ignored(&mut matcher, &dir.path().join("x.md"), false)
-            .unwrap_err();
-        let message = tool_error(&rule);
-        assert!(
-            !message.contains("ruletextsecret") && !message.contains("gitignore"),
-            "{message}"
-        );
-        assert_eq!(tool_error(&denied()), "该路径不在 API Key 允许的索引范围内");
-    }
-
     fn call(tool: Option<&str>, query: &str) -> ToolCallRecord {
         ToolCallRecord {
             id: "c".into(),
@@ -1646,6 +1089,27 @@ mod tests {
 
     fn summary(tool: Option<&str>, arguments: Value) -> Option<String> {
         tool_summary(&call(tool, &arguments.to_string()))
+    }
+
+
+    #[test]
+    fn response_limit_keeps_citation_numbers_and_counts_json_escaping() {
+        let mut response = json!({"answer":"结论 [1]、[2]","citations":[{"n":1},{"n":2}]});
+        let encoded = serde_json::to_vec(&response).unwrap().len();
+        let cap = encoded + 13 + 13 + 1;
+        add_excerpts(&mut response, ["文\"\\\u{01}再长一点", "x"], cap).unwrap();
+        assert_eq!(response["citations"][0]["excerpt"], "文\"\\\u{01}");
+        assert_eq!(response["citations"][1]["n"], 2);
+        assert!(response["citations"][1].get("excerpt").is_none());
+        assert!(serde_json::to_vec(&response).unwrap().len() <= cap);
+    }
+
+    #[test]
+    fn response_limit_rejects_oversize_answer_even_without_excerpts() {
+        let mut response = json!({"answer":"答".repeat(20),"citations":[]});
+        let error = add_excerpts(&mut response, std::iter::empty(), 30).unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(error.code, "ask_response_too_large");
     }
 
     #[test]

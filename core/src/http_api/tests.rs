@@ -1,7 +1,8 @@
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-#[path = "ask_tests.rs"]
+#[cfg(feature = "pf-extensions")]
+#[path = "../pf_extensions/ask_tests.rs"]
 mod ask_tests;
 
 struct Fixture {
@@ -148,6 +149,30 @@ impl Fixture {
         (rx, task)
     }
 }
+#[cfg(not(feature = "pf-extensions"))]
+#[tokio::test]
+async fn powerfully_routes_are_absent_without_default_features() {
+    let f = Fixture::new().await;
+    let key = f.key("upstream").await;
+    let secret = key["key"].as_str().unwrap();
+    for (method, path) in [
+        (reqwest::Method::GET, "/v1/ask"),
+        (reqwest::Method::POST, "/v1/ask"),
+        (reqwest::Method::POST, "/v1/file"),
+    ] {
+        let response = reqwest::Client::new()
+            .request(method, format!("{}{path}", f.url))
+            .bearer_auth(secret)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = response.json::<Value>().await.unwrap();
+        assert_eq!(body["error"]["code"], "not_found");
+    }
+    f.finish().await;
+}
+
 #[tokio::test]
 async fn authentication_keys_private_storage_and_stop_restore() {
     let f = Fixture::new().await;
@@ -194,7 +219,10 @@ async fn authentication_keys_private_storage_and_stop_restore() {
     let status = r.json::<Value>().await.unwrap();
     assert_eq!(status["decision_configured"], false);
     assert_eq!(status["version"], sag_protocol::BUILD_VERSION);
+    #[cfg(feature = "pf-extensions")]
     assert_eq!(status["sag_version"], status["version"]);
+    #[cfg(not(feature = "pf-extensions"))]
+    assert!(status.get("sag_version").is_none());
     f.service
         .api
         .manage(

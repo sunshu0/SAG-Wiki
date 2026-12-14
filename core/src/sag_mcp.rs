@@ -79,7 +79,8 @@ pub struct SagTools {
     pub scope: Vec<String>,
     pub references: Vec<String>,
     pub enabled: Vec<String>,
-    pub(crate) api_scope: Option<crate::http_api::ask::ToolScope>,
+    #[cfg(feature = "pf-extensions")]
+    pub(crate) api_scope: Option<crate::pf_extensions::scope::ToolScope>,
     pub cancel: CancellationToken,
     pub progress: Arc<dyn Fn(&str, usize) + Send + Sync>,
 }
@@ -142,7 +143,7 @@ fn context_lines() -> usize {
 }
 
 impl SagTools {
-    fn selected_paths(&self, requested: Option<&str>) -> Result<Vec<PathBuf>> {
+    pub(crate) fn selected_paths(&self, requested: Option<&str>) -> Result<Vec<PathBuf>> {
         let mut allowed: Vec<PathBuf> = if self.scope.is_empty() {
             self.store
                 .roots()?
@@ -174,22 +175,6 @@ impl SagTools {
             Ok(roots)
         }
     }
-    fn with_api_scope<T>(&self, check: impl FnOnce(&crate::http_api::ask::ToolScope) -> Result<T>) -> Result<Option<T>> {
-        self.api_scope.as_ref().map(check).transpose()
-    }
-    fn api_files(&self, requested: Option<&str>) -> Result<Option<Vec<String>>> {
-        Ok(self.with_api_scope(|scope| scope.files(&self.store, requested))?.flatten())
-    }
-    fn walk_roots(&self, requested: Option<&str>) -> Result<Vec<PathBuf>> {
-        match self.with_api_scope(|scope| scope.walk_roots(&self.store, requested))?.flatten() {
-            Some(paths) => Ok(paths),
-            None => self.selected_paths(requested),
-        }
-    }
-    fn guard_file(&self, path: &Path) -> Result<()> {
-        self.with_api_scope(|scope| scope.check_file(&self.store, path))?;
-        Ok(())
-    }
     fn selected_file_paths(&self, requested: Option<&str>) -> Result<Vec<PathBuf>> {
         let mut paths = self.scope.iter()
             .map(|path| {
@@ -220,10 +205,11 @@ impl SagTools {
         recursive: bool,
         mut visit: impl FnMut(&Path, &Path, fs::Metadata) -> Result<bool>,
     ) -> Result<()> {
-        let excluded = self.store.excluded_directories()?;
+        #[cfg(feature = "pf-extensions")]
         if self.api_scope.is_some() {
-            return self.visit_api(&paths, recursive, &excluded, visit);
+            return self.visit_api(&paths, recursive, visit);
         }
+        let excluded = self.store.excluded_directories()?;
         let projects = self.store.roots()?;
         for root in paths {
             let source = self.store.conversion_source(&root)?;
@@ -263,54 +249,6 @@ impl SagTools {
         }
         Ok(())
     }
-    // API scopes never walk the filesystem; see ToolScope::walk_entries.
-    fn visit_api(
-        &self,
-        paths: &[PathBuf],
-        recursive: bool,
-        excluded: &[String],
-        mut visit: impl FnMut(&Path, &Path, fs::Metadata) -> Result<bool>,
-    ) -> Result<()> {
-        let filter = crate::http_api::ask::WalkFilter {
-            show_hidden: self.settings.show_hidden,
-            excluded_names: &self.settings.excluded,
-            excluded_directories: excluded,
-        };
-        let scope = self.api_scope.as_ref().context("缺少 API 范围")?;
-        let cancelled = || self.cancel.is_cancelled();
-        let Some(entries) = scope.walk_entries(&self.store, paths, recursive, &filter, &cancelled)? else {
-            // Unrestricted Keys without a scope see the whole library natively.
-            let mut native = self.clone();
-            native.api_scope = None;
-            return native.visit(paths.to_vec(), recursive, visit);
-        };
-        // Authorization of an entry happens where it is returned or read (guard_entry),
-        // so pattern, offset and page length filter first.
-        for entry in entries {
-            if self.cancel.is_cancelled() { bail!("已停止") }
-            // The entry must still have the type it had in the exact set: a synthesized
-            // directory replaced by a file (or a link) is skipped, never listed or read.
-            let Ok(metadata) = fs::symlink_metadata(&entry.path) else { continue };
-            let expected = if entry.read.is_some() { metadata.is_file() } else { metadata.is_dir() };
-            if !expected || metadata.file_type().is_symlink() { continue; }
-            if !visit(&entry.path, &entry.base, metadata)? {
-                return Ok(());
-            }
-        }
-        Ok(())
-    }
-    fn api_read_path(&self, path: &Path) -> Option<PathBuf> {
-        self.api_scope.as_ref().map_or_else(|| Some(path.to_owned()), |scope| scope.read_path(path))
-    }
-    fn guard_entry(&self, path: &Path, directory: bool) -> Result<()> {
-        self.with_api_scope(|scope| scope.check_entry(&self.store, path, directory))?;
-        Ok(())
-    }
-    // The native Windows walk reads directory sizes from the listing, which are 0;
-    // a direct metadata query reports allocation sizes instead.
-    fn listed_size(&self, metadata: &fs::Metadata) -> u64 {
-        if cfg!(windows) && self.api_scope.is_some() && metadata.is_dir() { 0 } else { metadata.len() }
-    }
     fn pattern(pattern: Option<&str>) -> Result<Option<Pattern>> {
         pattern
             .map(Pattern::new)
@@ -333,7 +271,10 @@ impl SagTools {
         if args.length == 0 {
             bail!("length 必须大于 0")
         }
+        #[cfg(feature = "pf-extensions")]
         let paths = self.walk_roots(args.path.as_deref())?;
+        #[cfg(not(feature = "pf-extensions"))]
+        let paths = self.selected_paths(args.path.as_deref())?;
         let pattern = Self::pattern(args.pattern.as_deref())?;
         let mut items = vec![];
         let mut skipped = 0;
@@ -342,8 +283,12 @@ impl SagTools {
             if !Self::matches(&pattern, path, base) { return Ok(true) }
             if skipped < args.offset { skipped += 1; return Ok(true) }
             if items.len() == args.length { more = true; return Ok(false) }
+            #[cfg(feature = "pf-extensions")]
             self.guard_entry(path, metadata.is_dir())?;
-            items.push(json!({"path":store::path_text(path)?,"type":if metadata.is_dir(){"directory"}else{"file"},"size":self.listed_size(&metadata),"modified_ms":metadata.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_millis()}));
+            let size = metadata.len();
+            #[cfg(feature = "pf-extensions")]
+            let size = self.listed_size(&metadata, size);
+            items.push(json!({"path":store::path_text(path)?,"type":if metadata.is_dir(){"directory"}else{"file"},"size":size,"modified_ms":metadata.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_millis()}));
             Ok(true)
         })?;
         Ok(Output::new(
@@ -388,17 +333,21 @@ impl SagTools {
         if args.length == 0 {
             bail!("length 必须大于 0")
         }
-        let path = if let Some(files) = self.api_files(Some(&args.path))? {
-            anyhow::ensure!(!Path::new(&args.path).is_dir(), "read 需要文件路径");
-            PathBuf::from(files.into_iter().next().context("找不到可读文件")?)
-        } else {
-            self.selected_paths(Some(&args.path))?.remove(0)
+        #[cfg(feature = "pf-extensions")]
+        let scoped_path = self.scoped_read(&args.path)?;
+        #[cfg(not(feature = "pf-extensions"))]
+        let scoped_path = None;
+        let path = match scoped_path {
+            Some(path) => path,
+            None => self.selected_paths(Some(&args.path))?.remove(0),
         };
+        #[cfg(feature = "pf-extensions")]
         self.guard_file(&path)?;
         if !path.is_file() {
             bail!("read 需要文件路径")
         }
         let document = self.store.document(&path)?;
+        #[cfg(feature = "pf-extensions")]
         self.guard_file(Path::new(&document.path))?;
         let total = document.body.chars().count();
         if args.offset > total {
@@ -539,7 +488,10 @@ impl SagTools {
         if args.query.is_empty() || args.query.chars().count() > TEXT_LIMIT || args.length == 0 {
             bail!("query 长度必须为 1–2000 字符，length 必须大于 0")
         }
+        #[cfg(feature = "pf-extensions")]
         let paths = self.walk_roots(args.path.as_deref())?;
+        #[cfg(not(feature = "pf-extensions"))]
+        let paths = self.selected_paths(args.path.as_deref())?;
         let pattern = Self::pattern(args.pattern.as_deref())?;
         let regex = regex::RegexBuilder::new(&regex::escape(&args.query))
             .case_insensitive(!args.case_sensitive)
@@ -550,18 +502,23 @@ impl SagTools {
         let mut more = false;
         let mut remaining = TEXT_LIMIT;
         let mut truncated = false;
+        #[allow(unused_mut)]
         let mut check = |path: &Path| -> Result<bool> {
-            let Some(read) = self.api_read_path(path) else { return Ok(true) };
-            if !text::is_supported(&read) { return Ok(true); }
-            self.guard_entry(path, false)?;
+            #[cfg(not(feature = "pf-extensions"))]
+            let read = path;
+            #[cfg(feature = "pf-extensions")]
+            let scoped_path = self.scoped_grep_path(path)?;
+            #[cfg(feature = "pf-extensions")]
+            let Some(read) = scoped_path.as_deref() else { return Ok(true) };
             let mut allowed = vec![];
-            let Some(document) = self.store.matching_document(&read, |body| {
-                allowed = text::indexable_ranges(body, &read);
+            let Some(document) = self.store.matching_document(read, |body| {
+                allowed = text::indexable_ranges(body, read);
                 allowed.iter().any(|&(start, end)| regex.is_match(&body[start..end]))
             })? else { return Ok(true); };
+            #[cfg(feature = "pf-extensions")]
             self.guard_file(Path::new(&document.path))?;
             let lines = text::Lines::new(&document.body);
-            let tables = if table_rows { text::table::parse(&document.body, &read) } else { Vec::new() };
+            let tables = if table_rows { text::table::parse(&document.body, read) } else { Vec::new() };
             let starts=lines.spans.iter().map(|(start,_)|*start).collect::<Vec<_>>();
             for (allowed_start, allowed_end) in allowed {
                 for found in regex.find_iter(&document.body[allowed_start..allowed_end]) {
@@ -609,6 +566,7 @@ impl SagTools {
             }
             Ok(true)
         };
+        #[cfg(feature = "pf-extensions")]
         if self.api_scope.is_some() {
             // The native prefilter reads raw paths before the scoped path can be checked.
             self.visit(paths, true, |path, base, metadata| {
@@ -620,6 +578,8 @@ impl SagTools {
         } else {
             self.grep_files(paths, &pattern, &regex, check)?;
         }
+        #[cfg(not(feature = "pf-extensions"))]
+        self.grep_files(paths, &pattern, &regex, check)?;
         Ok(Output::new(
             json!({"query":args.query,"matches":matches,"offset":args.offset,"has_more":more,"next_offset":more.then_some(args.offset+matches.len()),"character_limit":TEXT_LIMIT,"returned_characters":TEXT_LIMIT-remaining,"truncated":truncated || more}),
             sources,
@@ -643,11 +603,10 @@ impl SagTools {
             if args.query.trim().is_empty() || args.query.chars().count() > 2000 {
                 bail!("检索问题不能为空或超过 2000 字符")
             }
-            let this = self.clone();
-            let requested = args.path.clone();
-            let api_files = if self.api_scope.is_some() {
-                tokio::task::spawn_blocking(move || this.api_files(requested.as_deref())).await??
-            } else { None };
+            #[cfg(feature = "pf-extensions")]
+            let api_files = self.scoped_search_files(args.path.as_deref()).await?;
+            #[cfg(not(feature = "pf-extensions"))]
+            let api_files: Option<Vec<String>> = None;
             let files_only = files_only || api_files.is_some();
             let selected_paths = if let Some(files) = api_files {
                 files.into_iter().map(PathBuf::from).collect()
@@ -687,7 +646,11 @@ impl SagTools {
             };
             let version = self.store.version()?;
             let key = models::jev_secret(&self.data_dir, &self.settings.jev)?;
-            let cache_key = self.api_scope.is_none().then(|| store::JevResultKey {
+            #[cfg(not(feature = "pf-extensions"))]
+            let cache_results = true;
+            #[cfg(feature = "pf-extensions")]
+            let cache_results = self.api_scope.is_none();
+            let cache_key = cache_results.then(|| store::JevResultKey {
                 query: args.query.clone(),
                 scope: scope.clone(),
                 files_only: files_only_scope,
@@ -723,6 +686,7 @@ impl SagTools {
                         let query = &args.query;
                         let http = &http;
                         async move {
+                            #[cfg(feature = "pf-extensions")]
                             for candidate in candidates.iter().chain(&evidence) {
                                 self.guard_file(Path::new(&candidate.path))?;
                             }
@@ -769,12 +733,14 @@ impl SagTools {
             let mut sources = vec![];
             let mut documents = std::collections::HashMap::new();
             for candidate in output.results {
+                #[cfg(feature = "pf-extensions")]
                 self.guard_file(Path::new(&candidate.path))?;
                 let (document, tables, lines) = match documents.entry(candidate.path.clone()) {
                     std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
                     std::collections::hash_map::Entry::Vacant(entry) => {
                         let path = Path::new(&candidate.path);
                         let document = self.store.document(path)?;
+                        #[cfg(feature = "pf-extensions")]
                         self.guard_file(Path::new(&document.path))?;
                         let tables = if table_rows { text::table::parse(&document.body, path) } else { Vec::new() };
                         let lines = (!tables.is_empty()).then(|| text::Lines::new(&document.body));
@@ -862,7 +828,8 @@ impl ServerHandler for SagTools {
             .await;
         Ok(match result {
             Ok(output) => CallToolResult::structured(tool_result(output)),
-            Err(error) if self.api_scope.is_some() => CallToolResult::error(vec![ContentBlock::text(crate::http_api::ask::tool_error(&error))]),
+            #[cfg(feature = "pf-extensions")]
+            Err(error) if self.api_scope.is_some() => CallToolResult::error(vec![ContentBlock::text(crate::pf_extensions::scope::tool_error(&error))]),
             Err(error) => CallToolResult::error(vec![ContentBlock::text(format!("{error:#}"))]),
         }
         .into())
@@ -906,6 +873,7 @@ pub(crate) mod tests {
         let store = Arc::new(Store::open(&dir.path().join("test.sqlite")).unwrap());
         store.add_root(&root).unwrap();
         let tools = SagTools {
+            #[cfg(feature = "pf-extensions")]
             api_scope: None,
             store,
             http: Arc::new(crate::model_http::ModelHttp::default()),

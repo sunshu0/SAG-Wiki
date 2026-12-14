@@ -509,7 +509,7 @@ async fn report_tools(answer: TcpListener, calls: Vec<Value>) -> (Value, Vec<Str
 
 #[tokio::test]
 async fn api_vision_scope_exports_canonical_directories_and_files() {
-    use super::ask::ToolScope;
+    use crate::pf_extensions::scope::ToolScope;
 
     fn path(path: &Path) -> String {
         let value = path.canonicalize().unwrap().to_str().unwrap().to_owned();
@@ -1573,7 +1573,7 @@ async fn native_ask_disconnected_client_cancels_model() {
     f.finish().await;
 }
 
-fn sag_tools(f: &Fixture, api_scope: Option<super::ask::ToolScope>) -> crate::sag_mcp::SagTools {
+fn sag_tools(f: &Fixture, api_scope: Option<crate::pf_extensions::scope::ToolScope>) -> crate::sag_mcp::SagTools {
     crate::sag_mcp::SagTools {
         store: f.service.store.clone(),
         http: f.service.model_http(),
@@ -1647,7 +1647,7 @@ async fn compare_large_library(record_timings: bool) {
     let store = f.service.store.clone();
     let started = std::time::Instant::now();
     let scope =
-        tokio::task::spawn_blocking(move || super::ask::ToolScope::new(access, &store, &[]))
+        tokio::task::spawn_blocking(move || crate::pf_extensions::scope::ToolScope::new(access, &store, &[]))
             .await
             .unwrap()
             .unwrap_or_else(|error| panic!("{}", error.message));

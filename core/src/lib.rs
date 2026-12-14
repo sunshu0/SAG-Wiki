@@ -40,5 +40,7 @@ pub mod explore;
 pub mod service;
 pub mod server;
 pub mod http_api;
+#[cfg(feature = "pf-extensions")]
+mod pf_extensions;
 pub mod api_autostart;
 mod skill_http;

@@ -105,6 +105,8 @@ curl http://127.0.0.1:24681/v1/search \
 
 ## 问答
 
+问答与文档分页由默认启用的 Cargo feature `pf-extensions` 提供。自行构建并关闭该 feature 后，已鉴权的 `/v1/ask` 与 `/v1/file` 请求会收到 404。
+
 <ApiEndpoint method="GET" path="/v1/ask" />
 
 返回 `sag_version`、`default_model`、`available_models`、`modes` 和 `byok_enabled`。可选模型列表以当前问答模型开头，再列出已配置模型档案的模型，重复项仅保留一次。每项包含 `id`、`supports_reasoning_effort`、`reasoning_efforts` 和 `default_reasoning_effort`。档案未设置默认思考强度时，该值为 `null`。
@@ -187,6 +189,8 @@ curl http://127.0.0.1:24681/v1/folders \
 ## 服务状态
 
 <ApiEndpoint method="GET" path="/v1/status" />
+
+启用 `pf-extensions` 时，响应还提供与 `version` 相同的 `sag_version`。
 
 <Tabs className="api-examples" items={["cURL", "200 响应"]}>
 

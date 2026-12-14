@@ -32,9 +32,9 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 mod access;
-pub(crate) mod ask;
-use access::KeyScope;
-mod file;
+pub(crate) use access::KeyScope;
+#[cfg(feature = "pf-extensions")]
+use crate::pf_extensions::{self, ask, file};
 mod mcp;
 mod web;
 
@@ -98,7 +98,8 @@ pub struct ApiService {
     running: Mutex<Option<Running>>,
     last_error: Mutex<Option<String>>,
     gate: tokio::sync::Mutex<()>,
-    ask_slots: Arc<Semaphore>,
+    #[cfg(feature = "pf-extensions")]
+    pub(crate) ask_slots: Arc<Semaphore>,
 }
 pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut file = tempfile::NamedTempFile::new_in(path.parent().context("缺少配置目录")?)?;
@@ -203,6 +204,7 @@ impl ApiService {
             running: Mutex::new(None),
             last_error: Mutex::new(None),
             gate: tokio::sync::Mutex::new(()),
+            #[cfg(feature = "pf-extensions")]
             ask_slots: Arc::new(Semaphore::new(ask::concurrency_limit())),
         }))
     }
@@ -532,8 +534,8 @@ fn validate_address(host: &str, port: u16) -> Result<()> {
     Ok(())
 }
 
-type HttpResponse = Response<BoxBody<Bytes, std::convert::Infallible>>;
-fn response(status: StatusCode, value: Value) -> HttpResponse {
+pub(crate) type HttpResponse = Response<BoxBody<Bytes, std::convert::Infallible>>;
+pub(crate) fn response(status: StatusCode, value: Value) -> HttpResponse {
     Response::builder()
         .status(status)
         .header("content-type", "application/json; charset=utf-8")
@@ -542,29 +544,29 @@ fn response(status: StatusCode, value: Value) -> HttpResponse {
         .unwrap()
 }
 #[derive(Debug)]
-struct ApiError {
-    status: StatusCode,
-    code: &'static str,
-    message: String,
+pub(crate) struct ApiError {
+    pub(crate) status: StatusCode,
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
 }
 impl ApiError {
-    fn new(status: StatusCode, code: &'static str, message: impl ToString) -> Self {
+    pub(crate) fn new(status: StatusCode, code: &'static str, message: impl ToString) -> Self {
         Self {
             status,
             code,
             message: message.to_string(),
         }
     }
-    fn internal(e: impl ToString) -> Self {
+    pub(crate) fn internal(e: impl ToString) -> Self {
         Self::new(StatusCode::INTERNAL_SERVER_ERROR, "internal_error", e)
     }
-    fn unauthorized() -> Self {
+    pub(crate) fn unauthorized() -> Self {
         Self::new(StatusCode::UNAUTHORIZED, "unauthorized", "未授权")
     }
-    fn stopped() -> Self {
+    pub(crate) fn stopped() -> Self {
         Self::new(StatusCode::SERVICE_UNAVAILABLE, "api_stopped", "API 已关闭")
     }
-    fn bad(e: impl ToString) -> Self {
+    pub(crate) fn bad(e: impl ToString) -> Self {
         Self::new(StatusCode::BAD_REQUEST, "invalid_request", e)
     }
     fn response(self, id: &str) -> HttpResponse {
@@ -646,13 +648,15 @@ async fn handle_http(
     let cancel = CancellationToken::new();
     let _guard = cancel.clone().drop_guard();
     let operation = async {
+        #[cfg(feature = "pf-extensions")]
         if request.uri().path() == "/v1/ask" && request.method() == hyper::Method::POST {
-            ask::handle_post(request, service, access, cancel.clone(), started, &id,
+            return ask::handle_post(request, service, access, cancel.clone(), started, &id,
                 ask::StreamTokens {
                     key: key.clone(), api_enabled: api_enabled.clone(),
                     stop: stop.clone(), disconnected: disconnected.clone(),
-                }).await
-        } else if is_mcp {
+                }).await;
+        }
+        if is_mcp {
             request.headers_mut().remove(hyper::header::AUTHORIZATION);
             mcp::handle(request, service, access, cancel.clone(), started, &id, local).await
         } else {
@@ -701,8 +705,12 @@ async fn dispatch(
 ) -> std::result::Result<Value, ApiError> {
     let path = request.uri().path();
     let expected = match path {
-        "/v1/search" | "/v1/file" => hyper::Method::POST,
+        "/v1/search" => hyper::Method::POST,
+        #[cfg(feature = "pf-extensions")]
+        "/v1/file" => hyper::Method::POST,
+        #[cfg(feature = "pf-extensions")]
         "/v1/ask" if request.method() == hyper::Method::GET => hyper::Method::GET,
+        #[cfg(feature = "pf-extensions")]
         "/v1/ask" => hyper::Method::POST,
         "/v1/folders" | "/v1/status" => hyper::Method::GET,
         _ => {
@@ -721,16 +729,19 @@ async fn dispatch(
         ));
     }
     match path {
+        #[cfg(feature = "pf-extensions")]
         "/v1/ask" => ask::handle(request, service, access).await,
+        #[cfg(feature = "pf-extensions")]
         "/v1/file" => file::handle(request, service, access, cancel, started).await,
         "/v1/status" => {
             let c = service.api.config.lock().unwrap().clone();
             let store = service.store.clone();
             let roots = tokio::task::spawn_blocking(move || access.status_roots(&store))
                 .await.map_err(ApiError::internal)??;
-            Ok(
-                json!({"version":sag_protocol::BUILD_VERSION,"sag_version":sag_protocol::BUILD_VERSION,"api":{"enabled":c.enabled,"running":true},"decision_configured":service.cli.status().map_err(ApiError::internal)?.jev_configured,"roots":roots}),
-            )
+            let status = json!({"version":sag_protocol::BUILD_VERSION,"api":{"enabled":c.enabled,"running":true},"decision_configured":service.cli.status().map_err(ApiError::internal)?.jev_configured,"roots":roots});
+            #[cfg(feature = "pf-extensions")]
+            let status = pf_extensions::status_with_version(status);
+            Ok(status)
         }
         "/v1/folders" => {
             let url = reqwest::Url::parse(&format!("http://localhost{}", request.uri()))
@@ -1078,6 +1089,7 @@ async fn search_with_store(
         .map_err(ApiError::internal)?
     } else {
         let tools = SagTools {
+            #[cfg(feature = "pf-extensions")]
             api_scope: None,
             store: store.clone(),
             http: model_http,

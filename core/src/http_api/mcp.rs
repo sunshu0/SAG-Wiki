@@ -253,6 +253,7 @@ fn match_documents(
     let bases: Vec<PathBuf> = resolved.iter().map(PathBuf::from).collect();
     let settings = store.settings().map_err(ApiError::internal)?;
     let tools = SagTools {
+        #[cfg(feature = "pf-extensions")]
         api_scope: None,
         store: store.clone(),
         http,

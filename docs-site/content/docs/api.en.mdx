@@ -105,6 +105,8 @@ No matches returns `200` with an empty array. Already indexed content can be sea
 
 ## Q&A
 
+The default Cargo feature `pf-extensions` provides Q&A and document pages. In custom builds that disable it, authenticated requests to `/v1/ask` and `/v1/file` receive 404.
+
 <ApiEndpoint method="GET" path="/v1/ask" />
 
 Returns `sag_version`, `default_model`, `available_models`, `modes` and `byok_enabled`. The model list starts with the current answer model and includes each configured model profile once. Each entry has `id`, `supports_reasoning_effort`, `reasoning_efforts` and `default_reasoning_effort`. An unset profile default is `null`.
@@ -187,6 +189,8 @@ All roots are listed together; subfolders are browsed one level at a time. No ma
 ## Service status
 
 <ApiEndpoint method="GET" path="/v1/status" />
+
+With `pf-extensions` enabled, the response also includes `sag_version` with the same value as `version`.
 
 <Tabs className="api-examples" items={["cURL", "200 response"]}>
 

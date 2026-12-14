@@ -9,7 +9,7 @@ use std::path::Path;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
-pub(super) enum KeyScope {
+pub(crate) enum KeyScope {
     #[default]
     All,
     Folders {
@@ -18,7 +18,7 @@ pub(super) enum KeyScope {
 }
 
 #[derive(Clone, Serialize, Deserialize)]
-pub(super) struct DirectoryGrant {
+pub(crate) struct DirectoryGrant {
     path: String,
     canonical: String,
 }
@@ -90,7 +90,7 @@ impl KeyScope {
     }
 
     /// None is explicitly unrestricted; Some(empty) must never represent all.
-    pub(super) fn validate(
+    pub(crate) fn validate(
         &self,
         store: &Store,
     ) -> std::result::Result<Option<Vec<String>>, ApiError> {
@@ -114,7 +114,7 @@ impl KeyScope {
         Ok(Some(paths))
     }
 
-    pub(super) fn resolve(
+    pub(crate) fn resolve(
         &self,
         store: &Store,
         requested: &[String],
@@ -167,7 +167,7 @@ impl KeyScope {
     /// Restricted requests use exact indexed file identities before retrieval.
     /// Legacy directory SQL normalizes backslashes for Windows and therefore
     /// cannot be a permission boundary for Unix filenames containing '\\'.
-    pub(super) fn search_scope(
+    pub(crate) fn search_scope(
         &self,
         store: &Store,
         requested: &[String],
@@ -232,7 +232,7 @@ impl KeyScope {
         Ok((files, true))
     }
 
-    pub(super) fn check_document(
+    pub(crate) fn check_document(
         &self,
         store: &Store,
         path: &Path,

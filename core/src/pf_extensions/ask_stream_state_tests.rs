@@ -24,7 +24,7 @@ fn progress() -> Progress {
     }
 }
 
-async fn read_events(response: super::super::HttpResponse) -> Vec<(String, Value)> {
+async fn read_events(response: HttpResponse) -> Vec<(String, Value)> {
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     std::str::from_utf8(&bytes)
         .unwrap()

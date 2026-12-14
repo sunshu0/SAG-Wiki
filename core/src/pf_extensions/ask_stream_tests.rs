@@ -308,7 +308,7 @@ async fn streaming_disconnect_releases_model_and_ask_slot() {
         0
     );
     tokio::time::timeout(Duration::from_secs(5), async {
-        while f.service.api.ask_slots.available_permits() != super::super::ask::concurrency_limit()
+        while f.service.api.ask_slots.available_permits() != crate::pf_extensions::ask::concurrency_limit()
         {
             tokio::task::yield_now().await;
         }
@@ -431,7 +431,7 @@ async fn streaming_completed_answer_survives_deadline_before_body_is_read() {
     let slots = f.service.api.ask_slots.clone();
     let permits = slots.available_permits() as u32;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-    let body = crate::http_api::ask::stream_fixture(f.service.clone(), deadline).into_body();
+    let body = crate::pf_extensions::ask::stream_fixture(f.service.clone(), deadline).into_body();
     let (model, _) = tokio::time::timeout(Duration::from_secs(5), next_request(&listener))
         .await
         .unwrap();
@@ -463,7 +463,7 @@ async fn streaming_unread_body_reports_backpressure_and_cancels_model() {
     let f = Fixture::new().await;
     let listener = prepare_answer(&f, false).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-    let body = crate::http_api::ask::stream_fixture(f.service.clone(), deadline).into_body();
+    let body = crate::pf_extensions::ask::stream_fixture(f.service.clone(), deadline).into_body();
     let mut model = open_model_stream(&listener).await;
     let delta = model_delta(json!({"reasoning_content":"a"}));
     model.write_all(delta.repeat(257).as_bytes()).await.unwrap();
@@ -483,7 +483,7 @@ async fn streaming_answer_limit_counts_cumulative_utf8_and_cancels_model() {
     let f = Fixture::new().await;
     let listener = prepare_answer(&f, false).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
-    let mut body = crate::http_api::ask::stream_fixture(f.service.clone(), deadline).into_body();
+    let mut body = crate::pf_extensions::ask::stream_fixture(f.service.clone(), deadline).into_body();
     let mut model = open_model_stream(&listener).await;
     let limit = sag_protocol::MAX_RESPONSE as usize;
     let deltas = ["界".repeat(limit / 3), "x".repeat(limit % 3)];
