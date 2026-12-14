@@ -120,9 +120,11 @@ Send a `question` and, optionally, alternating user and assistant messages in `h
 | `reasoning_effort` | Overrides the mode’s reasoning setting. Values are `none`, `low`, `medium`, `high` and `max`. Available levels depend on the model and endpoint. |
 | `provider_override` | Supplies `protocol`, `base_url`, `api_key` (1–512 characters) and `model` (1–200 characters) for this request. The model inside the override takes precedence. |
 
-For `provider_override`, use `openai`, `openai_compatible`, `anthropic` or `gemini` with an OpenAI-compatible base URL. Given a bare origin, SAG uses `/v1` for Anthropic and `/v1beta/openai` for Gemini. SAG requires a public HTTPS destination and validates and pins DNS results. Redirects and proxies are disabled for the supplied provider. For local tests, set `SAG_API_BYOK_ALLOW_INSECURE_LOCAL=1` to allow HTTP to `localhost` or `127.0.0.1`. Set `SAG_API_ALLOW_BYOK=0` or `false` to disable overrides. SAG keeps the override in memory for the request and omits its key and URL from responses.
+Provider overrides are disabled by default. Set `SAG_API_ALLOW_BYOK` in the SAG process environment to `1` or `true` to enable them. The value is case-insensitive and surrounding whitespace is ignored. A request containing `provider_override` while overrides are disabled returns `403 byok_disabled`.
 
-Invalid options or a disallowed provider address return `400 bad_request`. When overrides are disabled, a request containing one returns `403 byok_disabled`.
+For `provider_override`, use `openai`, `openai_compatible`, `anthropic` or `gemini` with an OpenAI-compatible base URL. Given a bare origin, SAG uses `/v1` for Anthropic and `/v1beta/openai` for Gemini. SAG requires a public HTTPS destination and validates and pins DNS results. Redirects and proxies are disabled for the supplied provider. For local tests, set `SAG_API_BYOK_ALLOW_INSECURE_LOCAL=1` to allow HTTP to `localhost` or `127.0.0.1`. SAG keeps the override in memory for the request and omits its key and URL from responses. Invalid options or a disallowed provider address return `400 bad_request`.
+
+By default, the HTTP Q&A system prompt adds identity and confidentiality rules for the Powerfully investment research assistant. The rules instruct the assistant to protect its underlying model and internal configuration while continuing to retrieve and cite facts from research reports. Set `SAG_API_MODEL_SECRECY_GUARD` to `0` or `false` to disable the suffix. The value is case-insensitive and surrounding whitespace is ignored. While the guard is enabled, a non-blank `SAG_API_SYSTEM_PROMPT_SUFFIX` replaces the default suffix. These settings apply only to the HTTP Q&A system prompt.
 
 ### Image reading in Q&A
 

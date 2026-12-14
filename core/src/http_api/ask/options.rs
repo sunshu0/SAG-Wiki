@@ -50,8 +50,10 @@ pub(super) fn bad_option(message: &str) -> ApiError {
 }
 
 pub(super) fn byok_enabled() -> bool {
-    !std::env::var("SAG_API_ALLOW_BYOK")
-        .is_ok_and(|value| value.trim() == "0" || value.trim().eq_ignore_ascii_case("false"))
+    std::env::var("SAG_API_ALLOW_BYOK").is_ok_and(|value| {
+        let value = value.trim();
+        value == "1" || value.eq_ignore_ascii_case("true")
+    })
 }
 
 pub(super) fn model_metadata(settings: &Settings) -> Vec<Value> {

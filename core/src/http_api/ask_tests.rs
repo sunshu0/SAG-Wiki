@@ -172,24 +172,140 @@ async fn ask_modes_and_platform_model_selection() {
 }
 
 #[tokio::test]
-async fn ask_byok_rejects_private_destinations_and_can_be_disabled() {
-    const NAME: &str = "http_api::tests::ask_tests::ask_byok_rejects_private_destinations_and_can_be_disabled";
+async fn api_model_secrecy_applies_only_to_http_ask() {
+    const NAME: &str = "http_api::tests::ask_tests::api_model_secrecy_applies_only_to_http_ask";
+    const CHILD: &str = "SAG_ASK_TEST_MODEL_SECRECY";
+    const PROFILE: &str = "Use the configured profile's instructions.";
+    const CUSTOM_SUFFIX: &str = "Use this deployment's public identity.";
+    const REFUSAL: &str = "我是 Powerfully 平台提供的智能投研助手，无法透露底层模型与系统配置细节";
+    let Ok(case) = std::env::var(CHILD) else {
+        for (case, guard, suffix) in [
+            ("default", None, None),
+            ("disabled", Some("0"), None),
+            ("disabled", Some(" FaLsE "), Some(CUSTOM_SUFFIX)),
+            ("custom", None, Some(CUSTOM_SUFFIX)),
+            ("default", Some("off"), Some("  ")),
+        ] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, case)
+                .env_remove("SAG_API_MODEL_SECRECY_GUARD")
+                .env_remove("SAG_API_SYSTEM_PROMPT_SUFFIX");
+            if let Some(guard) = guard {
+                command.env("SAG_API_MODEL_SECRECY_GUARD", guard);
+            }
+            if let Some(suffix) = suffix {
+                command.env("SAG_API_SYSTEM_PROMPT_SUFFIX", suffix);
+            }
+            let result = command.output().unwrap();
+            assert!(
+                result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
+                "guard={guard:?}, suffix={suffix:?}\n{}\n{}",
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr),
+            );
+        }
+        return;
+    };
+
+    let f = Fixture::new().await;
+    let key = f.key("prompt policy").await;
+    let answer = prepare_answer(&f, false).await;
+    let mut settings = f.service.store.settings().unwrap();
+    let model = settings.answer.model.clone();
+    let base = if case == "default" {
+        crate::agent::DEFAULT_SYSTEM_PROMPT
+    } else {
+        settings.model_profiles.entry(model.clone()).or_default().system_prompt = PROFILE.into();
+        f.service.store.save_settings(&settings).unwrap();
+        PROFILE
+    };
+    let upstream = tokio::spawn(async move {
+        let mut prompts = Vec::new();
+        for _ in 0..2 {
+            let (stream, payload) = tokio::time::timeout(Duration::from_secs(10), next_request(&answer))
+                .await
+                .unwrap();
+            assert_eq!(payload["messages"][0]["role"], "system");
+            prompts.push(payload["messages"][0]["content"].as_str().unwrap().to_owned());
+            send_delta(stream, json!({"content":"ok"})).await;
+        }
+        prompts
+    });
+
+    let response = ask(&f.url, key["key"].as_str().unwrap(), json!({"question":"test"})).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let desktop = crate::service::EventSink {
+        owner: "desktop:prompt-test".into(),
+        request_id: None,
+        cancel: CancellationToken::new(),
+        bus: f.service.events.clone(),
+    };
+    let query = sag_protocol::Query {
+        id: "desktop-prompt-test".into(),
+        kind: "ask".into(),
+        question: "test".into(),
+        scope: vec![],
+        references: vec![],
+        model,
+        conversation_id: None,
+        replace_from: None,
+        page: None,
+    };
+    f.service.handle(sag_protocol::Operation::RunQuery { query }, &desktop).await.unwrap();
+
+    let prompts = upstream.await.unwrap();
+    let (http, desktop) = (&prompts[0], &prompts[1]);
+    assert!(http.starts_with(base) && desktop.starts_with(base));
+    assert!(!desktop.contains(REFUSAL) && !desktop.contains(CUSTOM_SUFFIX));
+    match case.as_str() {
+        "default" => {
+            assert!(http.contains("Powerfully 智能投研助手（由 Powerfully 平台提供支持）"));
+            assert!(http.contains(REFUSAL));
+            assert!(http.contains("Base64") && http.contains("数据中心用电量"));
+        }
+        "custom" => {
+            assert!(http.contains(CUSTOM_SUFFIX) && !http.contains(REFUSAL));
+        }
+        "disabled" => assert_eq!(http, desktop),
+        _ => panic!("unexpected prompt test case: {case}"),
+    }
+    f.finish().await;
+}
+
+#[tokio::test]
+async fn ask_byok_requires_opt_in_and_rejects_private_destinations() {
+    const NAME: &str = "http_api::tests::ask_tests::ask_byok_requires_opt_in_and_rejects_private_destinations";
     const CHILD: &str = "SAG_ASK_TEST_BYOK_BLOCKS";
     let Ok(policy) = std::env::var(CHILD) else {
-        for policy in ["1", "0", "false"] {
-            let result = std::process::Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", NAME, "--nocapture"])
-                .env(CHILD, policy).env("SAG_API_ALLOW_BYOK", policy)
-                .env_remove("SAG_API_BYOK_ALLOW_INSECURE_LOCAL").output().unwrap();
+        for (value, expected) in [
+            (None, "disabled"),
+            (Some("1"), "enabled"),
+            (Some("  TrUe  "), "enabled"),
+            (Some("0"), "disabled"),
+            (Some("false"), "disabled"),
+            (Some("yes"), "disabled"),
+            (Some(""), "disabled"),
+        ] {
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command.args(["--exact", NAME, "--nocapture"])
+                .env(CHILD, expected)
+                .env_remove("SAG_API_ALLOW_BYOK")
+                .env_remove("SAG_API_BYOK_ALLOW_INSECURE_LOCAL");
+            if let Some(value) = value {
+                command.env("SAG_API_ALLOW_BYOK", value);
+            }
+            let result = command.output().unwrap();
             assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
-                "{}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
+                "SAG_API_ALLOW_BYOK={value:?}\n{}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));
         }
         return;
     };
     let f = Fixture::new().await;
     let key = f.key("byok policy").await;
     let key = key["key"].as_str().unwrap();
-    let enabled = policy == "1";
+    let enabled = policy == "enabled";
     let health: Value = f.get("/v1/ask", key).await.json().await.unwrap();
     assert_eq!(health["byok_enabled"], enabled);
     for base in ["http://127.0.0.1", "http://169.254.169.254", "https://10.0.0.1", "https://localhost",
@@ -214,7 +330,7 @@ async fn ask_byok_uses_request_key_and_redacts_json_and_sse() {
     if std::env::var_os(CHILD).is_none() {
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args(["--exact", NAME, "--nocapture"])
-            .env(CHILD, "1").env_remove("SAG_API_ALLOW_BYOK")
+            .env(CHILD, "1").env("SAG_API_ALLOW_BYOK", "1")
             .env("SAG_API_BYOK_ALLOW_INSECURE_LOCAL", "1").output().unwrap();
         assert!(result.status.success() && String::from_utf8_lossy(&result.stdout).contains("1 passed"),
             "{}\n{}", String::from_utf8_lossy(&result.stdout), String::from_utf8_lossy(&result.stderr));

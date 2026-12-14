@@ -120,9 +120,11 @@ curl http://127.0.0.1:24681/v1/search \
 | `reasoning_effort` | 覆盖模式的思考强度。取值为 `none`、`low`、`medium`、`high` 或 `max`，可用档位取决于模型和接口。 |
 | `provider_override` | 为本次请求提供 `protocol`、`base_url`、`api_key`（1–512 个字符）和 `model`（1–200 个字符）。优先使用此对象中的模型。 |
 
-`provider_override` 的协议可填 `openai`、`openai_compatible`、`anthropic` 或 `gemini`，地址使用服务商提供的 OpenAI 兼容入口。仅提供主机地址时，Anthropic 使用 `/v1`，Gemini 使用 `/v1beta/openai`。SAG 仅访问公网 HTTPS 地址，校验并固定 DNS 解析结果，自带接口请求停用重定向和代理。仅在本地测试时可设置 `SAG_API_BYOK_ALLOW_INSECURE_LOCAL=1`，允许 HTTP 访问 `localhost` 或 `127.0.0.1`。设为 `SAG_API_ALLOW_BYOK=0` 或 `false` 可禁用自带密钥。自带模型配置只在本次请求内存中使用，响应省略上游地址和密钥。
+自带密钥默认关闭。只有将 SAG 进程的 `SAG_API_ALLOW_BYOK` 显式设为 `1` 或 `true` 才会启用，忽略大小写和首尾空白。关闭时，传入 `provider_override` 会返回 `403 byok_disabled`。
 
-选项有误或上游地址被拦截时返回 `400 bad_request`。停用自带密钥后，传入 `provider_override` 会返回 `403 byok_disabled`。
+`provider_override` 的协议可填 `openai`、`openai_compatible`、`anthropic` 或 `gemini`，地址使用服务商提供的 OpenAI 兼容入口。仅提供主机地址时，Anthropic 使用 `/v1`，Gemini 使用 `/v1beta/openai`。SAG 仅访问公网 HTTPS 地址，校验并固定 DNS 解析结果，自带接口请求停用重定向和代理。仅在本地测试时可设置 `SAG_API_BYOK_ALLOW_INSECURE_LOCAL=1`，允许 HTTP 访问 `localhost` 或 `127.0.0.1`。自带模型配置只在本次请求内存中使用，响应省略上游地址和密钥。选项有误或上游地址被拦截时返回 `400 bad_request`。
+
+HTTP 问答默认在系统提示词中追加 Powerfully 智能投研助手的身份与保密规则，要求回答保护底层模型和内部配置，正常检索和引用研报中的客观事实。将 `SAG_API_MODEL_SECRECY_GUARD` 设为 `0` 或 `false` 可关闭附加规则，忽略大小写和首尾空白。规则开启时，`SAG_API_SYSTEM_PROMPT_SUFFIX` 的非空白文本可替换默认附加内容。这些设置仅作用于 HTTP 问答的系统提示词。
 
 ### 问答读图
 
