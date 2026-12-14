@@ -908,6 +908,40 @@ async fn native_ask_scope_rejects_links_to_other_roots_when_supported() {
 }
 
 #[tokio::test]
+async fn ask_citing_a_document_with_a_figure_does_not_create_snapshots() {
+    let f = Fixture::new().await;
+    let folder = f.a.join("sub");
+    let path = folder.join("report.md");
+    std::fs::write(&path, "Sales rose this quarter. ![Sales chart](chart.png)\n").unwrap();
+    std::fs::write(folder.join("chart.png"), crate::figures::test_png(300, 200, 7)).unwrap();
+    f.service.store.scan(f.a.to_str().unwrap(), |_| {}).unwrap();
+    let key = scoped_key(&f, json!([folder])).await;
+    let listener = prepare_answer(&f, false).await;
+    let call = call_tool(0, "sag2_read", json!({"path":path}));
+    let model = tokio::spawn(async move {
+        let (stream, _) = next_request(&listener).await;
+        send_delta(stream, json!({"tool_calls":[call]})).await;
+        let (stream, _) = next_request(&listener).await;
+        send_delta(stream, json!({"content":"Sales rose this quarter [1]."})).await;
+    });
+
+    let response = ask(
+        &f.url,
+        key["key"].as_str().unwrap(),
+        json!({"question":"What changed this quarter?", "scope":[path]}),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: Value = response.json().await.unwrap();
+    assert_eq!(body["answer"], "Sales rose this quarter [1].");
+    assert_eq!(body["citations"][0]["path"], json!(path));
+    let snapshots = f.service.data_dir.join(crate::figures::SNAPSHOT_DIRECTORY);
+    assert!(!snapshots.exists(), "HTTP ask created snapshots at {snapshots:?}");
+    model.await.unwrap();
+    f.finish().await;
+}
+
+#[tokio::test]
 async fn native_ask_scope_can_select_a_conversion_by_original_file() {
     let f = Fixture::new().await;
     let original = f.a.join("sub/scan.rtf");

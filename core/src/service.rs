@@ -1518,14 +1518,16 @@ async fn execute_query(
             )
             .await?;
             message.status = "complete".into();
-            let store = state.store.clone();
-            let data_dir = state.data_dir.clone();
-            let answer = message.answer.clone();
-            let evidence = std::mem::take(&mut message.evidence);
-            message.evidence = tokio::task::spawn_blocking(move || {
-                attach_answer_figures(&store, &data_dir, &answer, evidence)
-            })
-            .await?;
+            if api.is_none() {
+                let store = state.store.clone();
+                let data_dir = state.data_dir.clone();
+                let answer = message.answer.clone();
+                let evidence = std::mem::take(&mut message.evidence);
+                message.evidence = tokio::task::spawn_blocking(move || {
+                    attach_answer_figures(&store, &data_dir, &answer, evidence)
+                })
+                .await?;
+            }
             message.context.as_mut().unwrap().elapsed_ms =
                 Some(started.elapsed().as_millis() as u64);
             let results = message.evidence.clone();
