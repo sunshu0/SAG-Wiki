@@ -115,6 +115,8 @@ curl http://127.0.0.1:24681/v1/search \
 
 传入 `question`，可同时在 `history` 中附上交替排列的用户和助手消息，在 `scope` 中指定服务器路径，或用 `stream: true` 接收 SSE。成功的 JSON 响应和 SSE `done` 事件都返回实际使用的模型，传入 `mode` 时也会返回所用模式。
 
+可在 `images` 中直接附图，每项含 `data`（Base64 或 data URL）以及可选的 `mime` 和 `name`。支持 PNG、JPEG、WebP 和 GIF，最多 4 张，每张解码后最多 5 MiB、8000 万像素。只传图片时可省略 `question`。带图请求体最多 28 MiB，除图片 `data` 外最多 256 KiB。图片在内存中处理，回答模型需支持视觉输入。
+
 | 可选字段 | 行为 |
 | --- | --- |
 | `mode` | `fast` 最多调用工具 4 次，停用 `read_image`，模型支持时默认关闭思考或使用低档。`standard` 为默认模式，沿用服务器设置。`deep` 最多调用工具 20 次，模型支持时默认使用高档思考。 |

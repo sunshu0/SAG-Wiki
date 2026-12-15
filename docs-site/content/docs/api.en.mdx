@@ -115,6 +115,8 @@ Returns `sag_version`, `default_model`, `available_models`, `modes` and `byok_en
 
 Send a `question` and, optionally, alternating user and assistant messages in `history`, server paths in `scope`, or `stream: true` for server-sent events. Successful JSON responses and SSE `done` events report the model used and include `mode` when supplied.
 
+Attach images in `images`. Each item takes `data` (Base64 or a data URL) and optional `mime` and `name`. PNG, JPEG, WebP and GIF are supported, with at most 4 images, 5 MiB decoded and 80 million pixels per image. Omit `question` for an image-only prompt. Requests with images allow up to 28 MiB total and 256 KiB excluding image `data`. SAG processes attachments in memory and requires a model that accepts images.
+
 | Optional field | Behavior |
 | --- | --- |
 | `mode` | `fast` allows 4 tool calls, disables `read_image` and defaults to off or low reasoning when supported. `standard` uses the server settings and is the default. `deep` allows 20 tool calls and defaults to high reasoning when supported. |
