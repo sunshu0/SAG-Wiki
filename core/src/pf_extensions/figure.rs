@@ -14,11 +14,13 @@ use hyper::{
     body::{Bytes, Incoming},
     Method, Request, Response, StatusCode, Uri,
 };
+use sag_protocol::types::FigureRef;
 use serde::Serialize;
 use std::{
+    collections::HashSet,
     fs,
     io::Read,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -96,31 +98,143 @@ fn raster_type(path: &Path) -> Option<&'static str> {
     }
 }
 
-fn asset(document: &IndexedDocument, path: &Path) -> Option<(PathBuf, &'static str)> {
+#[cfg(windows)]
+fn same_path(first: &Path, second: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
+
+    let first: Vec<u16> = first.as_os_str().encode_wide().collect();
+    let second: Vec<u16> = second.as_os_str().encode_wide().collect();
+    // Explicit lengths keep the comparison confined to the two path buffers.
+    let result = unsafe {
+        CompareStringOrdinal(
+            first.as_ptr(),
+            first.len() as i32,
+            second.as_ptr(),
+            second.len() as i32,
+            1,
+        )
+    };
+    result == CSTR_EQUAL
+}
+
+#[cfg(not(windows))]
+fn same_path(first: &Path, second: &Path) -> bool {
+    first == second
+}
+
+fn is_link(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    metadata.file_type().is_symlink()
+}
+
+fn has_directory(path: &Path, name: &str) -> bool {
+    path.parent().is_some_and(|parent| {
+        parent.components().any(|part| {
+            if cfg!(windows) {
+                part.as_os_str().eq_ignore_ascii_case(name)
+            } else {
+                part.as_os_str() == name
+            }
+        })
+    })
+}
+
+fn asset(
+    store: &Store,
+    access: &KeyScope,
+    document: &IndexedDocument,
+    path: &Path,
+) -> Option<(PathBuf, &'static str)> {
     let media = raster_type(path)?;
+    if path.components().any(|part| part == Component::ParentDir) {
+        return None;
+    }
     let root = document.source.parent()?;
-    let metadata = fs::symlink_metadata(path).ok()?;
+    let literal = index_path(path);
+    let actual = literal.canonicalize().ok()?;
+    if !same_path(&actual, &literal) || raster_type(&actual) != Some(media) {
+        return None;
+    }
+
+    let in_figure_dir = has_directory(&actual, figures::FIGURE_DIRECTORY);
+    let in_conversion = has_directory(&actual, crate::docling::OUTPUT_DIRECTORY);
+    let in_mineru_assets = has_directory(&actual, ".sag-mineru-assets");
+    let boundary = if in_figure_dir || in_conversion || in_mineru_assets {
+        if !document.converted || store.is_excluded(&actual).ok()? {
+            return None;
+        }
+        let output_parent = document.output.parent()?;
+        let allowed = if in_figure_dir {
+            actual.starts_with(figures::figure_directory(&document.output).ok()?)
+        } else {
+            in_mineru_assets
+                && (actual.starts_with(output_parent.join(".sag-mineru-assets"))
+                    || actual.starts_with(
+                        output_parent
+                            .join(".sag-pdf-parts")
+                            .join(".sag-mineru-assets"),
+                    ))
+                && store.authorize_image(&actual).is_ok()
+        };
+        if !allowed {
+            return None;
+        }
+        output_parent
+    } else {
+        if !actual.starts_with(root)
+            || store.authorize(&actual).is_err()
+            || access.check_document(store, &actual).is_err()
+        {
+            return None;
+        }
+        root
+    };
+    let levels = actual.strip_prefix(boundary).ok()?.components().count();
+    let ancestors: Vec<_> = literal.ancestors().take(levels + 1).collect();
+    for ancestor in ancestors.into_iter().rev() {
+        if is_link(&fs::symlink_metadata(ancestor).ok()?) {
+            return None;
+        }
+    }
+    let metadata = fs::symlink_metadata(&literal).ok()?;
     if !metadata.is_file() || !(1..=figures::MAX_ASSET_BYTES).contains(&metadata.len()) {
         return None;
     }
-    let actual = path.canonicalize().ok()?;
-    let in_document_cache = document.converted
-        && if actual
-            .components()
-            .any(|part| part.as_os_str() == figures::FIGURE_DIRECTORY)
-        {
-            figures::figure_directory(&document.output).is_ok_and(|dir| actual.starts_with(dir))
-        } else {
-            document
-                .output
-                .parent()
-                .is_some_and(|dir| actual.starts_with(dir))
-        };
-    let in_source = actual.starts_with(root) && !crate::docling::in_output(&actual);
-    if actual != index_path(path) || (!in_source && !in_document_cache) {
+    Some((actual, media))
+}
+
+fn read_asset(
+    store: &Store,
+    access: &KeyScope,
+    document: &IndexedDocument,
+    path: &Path,
+) -> Option<(PathBuf, Vec<u8>, &'static str)> {
+    let (actual, media) = asset(store, access, document, path)?;
+    let file = open_regular(&actual).ok()?;
+    let metadata = file.metadata().ok()?;
+    // Check the opened handle before reading if an ancestor changed after canonicalization.
+    if !same_path(&opened_path(&file).ok()?, &actual)
+        || !metadata.is_file()
+        || is_link(&metadata)
+        || !(1..=figures::MAX_ASSET_BYTES).contains(&metadata.len())
+    {
         return None;
     }
-    Some((actual, media))
+    let mut data = Vec::with_capacity(metadata.len() as usize);
+    file.take(figures::MAX_ASSET_BYTES + 1)
+        .read_to_end(&mut data)
+        .ok()?;
+    (1..=figures::MAX_ASSET_BYTES)
+        .contains(&(data.len() as u64))
+        .then_some((actual, data, media))
 }
 
 fn original_mentions_figures(path: &Path) -> bool {
@@ -130,34 +244,83 @@ fn original_mentions_figures(path: &Path) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
 }
 
-pub(super) fn for_citation(store: &Store, candidate: &mut Candidate) -> CitationFigures {
-    // The caller has checked the query's exact scope. Reuse the file endpoint's
-    // source and conversion checks before opening anything for figure discovery.
-    let Ok(document) = resolve_indexed_document(store, &KeyScope::All, &candidate.path) else {
+fn discover(
+    store: &Store,
+    access: &KeyScope,
+    document: &IndexedDocument,
+    ranges: &[(usize, usize)],
+    id: Option<&str>,
+    cancel: &CancellationToken,
+) -> Vec<FigureRef> {
+    let output = &document.output;
+    let read = |path: &Path| {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        read_asset(store, access, document, path)
+    };
+    let mut found = if document.converted {
+        figures::manifest_figures_matching(output, ranges, id, |id, path| {
+            valid_id(id) && read(path).is_some()
+        })
+        .unwrap_or_default()
+    } else {
+        vec![]
+    };
+    if (id.is_some() && !found.is_empty()) || found.len() == figures::MAX_PER_CANDIDATE {
+        return found;
+    }
+    if document.converted || original_mentions_figures(output) {
+        let seen: HashSet<_> = found.iter().map(|figure| figure.id.as_str()).collect();
+        let linked = figures::source_figures_matching(
+            output,
+            ranges,
+            document.converted,
+            id,
+            |id| !seen.contains(id),
+            |path| read(path).map(|(actual, data, _)| (actual, Some(data))),
+        );
+        let remaining = figures::MAX_PER_CANDIDATE - found.len();
+        found.extend(linked.into_iter().take(remaining));
+    }
+    found
+}
+
+pub(super) fn for_citation(
+    store: &Store,
+    access: &KeyScope,
+    candidate: &Candidate,
+    cancel: &CancellationToken,
+) -> CitationFigures {
+    let Ok(document) = resolve_indexed_document(store, access, &candidate.path) else {
         return CitationFigures { figures: vec![] };
     };
-    store.attach_figures(candidate);
-    let figures = candidate
-        .figures
-        .iter()
-        .filter_map(|item| {
-            if !valid_id(&item.id) {
-                return None;
-            }
-            asset(&document, Path::new(&item.path))?;
-            let caption = item.caption.trim();
-            let caption = if Path::new(caption).is_absolute() || caption.starts_with("file://") {
-                String::new()
-            } else {
-                caption.chars().take(512).collect()
-            };
-            Some(AnswerFigure {
-                id: item.id.clone(),
-                caption,
-                page: item.page,
-            })
-        })
-        .collect();
+    let figures = discover(
+        store,
+        access,
+        &document,
+        &Store::figure_ranges(candidate),
+        None,
+        cancel,
+    )
+    .into_iter()
+    .map(|item| {
+        let caption = item.caption.trim();
+        let file_uri = caption
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("file:"));
+        let caption = if Path::new(caption).is_absolute() || file_uri {
+            String::new()
+        } else {
+            caption.chars().take(512).collect()
+        };
+        AnswerFigure {
+            id: item.id,
+            caption,
+            page: item.page,
+        }
+    })
+    .collect();
     CitationFigures { figures }
 }
 
@@ -172,35 +335,21 @@ fn read_figure(
     if cancel.is_cancelled() {
         return Err(timed_out());
     }
-    let output = &document.output;
-    let allowed = |path: &Path| !cancel.is_cancelled() && asset(&document, path).is_some();
-    let matching = if document.converted {
-        figures::manifest_figure(output, id)
-            .filter(|figure| allowed(Path::new(&figure.path)))
-            .or_else(|| figures::source_figure(output, true, id, allowed))
-    } else if original_mentions_figures(output) {
-        figures::source_figure(output, false, id, allowed)
-    } else {
-        None
-    };
+    let matching = discover(
+        store,
+        access,
+        &document,
+        &[(1, usize::MAX)],
+        Some(id),
+        cancel,
+    )
+    .pop();
+    if cancel.is_cancelled() {
+        return Err(timed_out());
+    }
     let figure = matching.ok_or_else(missing)?;
-    let (actual, media) = asset(&document, Path::new(&figure.path)).ok_or_else(missing)?;
-    let file = open_regular(&actual).map_err(|_| missing())?;
-    let metadata = file.metadata().map_err(|_| missing())?;
-    // Verify the open handle as well, since an ancestor can change after canonicalize.
-    if opened_path(&file).ok().as_deref() != Some(actual.as_path())
-        || !metadata.is_file()
-        || !(1..=figures::MAX_ASSET_BYTES).contains(&metadata.len())
-    {
-        return Err(missing());
-    }
-    let mut data = Vec::with_capacity(metadata.len() as usize);
-    file.take(figures::MAX_ASSET_BYTES + 1)
-        .read_to_end(&mut data)
-        .map_err(|_| missing())?;
-    if !(1..=figures::MAX_ASSET_BYTES).contains(&(data.len() as u64)) {
-        return Err(missing());
-    }
+    let (_, data, media) =
+        read_asset(store, access, &document, Path::new(&figure.path)).ok_or_else(missing)?;
     let current = resolve_indexed_document(store, access, path)?;
     if current.source != document.source || current.output != document.output {
         return Err(missing());
@@ -243,4 +392,4 @@ pub(crate) async fn handle(
 
 #[cfg(test)]
 #[path = "figure_tests.rs"]
-mod tests;
+pub(crate) mod tests;

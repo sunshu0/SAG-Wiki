@@ -129,6 +129,10 @@ fn denied() -> anyhow::Error {
 }
 
 impl ToolScope {
+    pub(super) fn access(&self) -> &KeyScope {
+        &self.access
+    }
+
     pub(super) fn validate(&self, store: &Store) -> Result<(), ApiError> {
         self.access.validate(store).map(|_| ())
     }

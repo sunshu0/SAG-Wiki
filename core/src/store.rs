@@ -3911,7 +3911,7 @@ impl Store {
             })
             .collect();
     }
-    fn figure_ranges(candidate: &Candidate) -> Vec<(usize, usize)> {
+    pub(crate) fn figure_ranges(candidate: &Candidate) -> Vec<(usize, usize)> {
         if candidate.source_ranges.is_empty() {
             return if candidate.start_line > 0 && candidate.end_line >= candidate.start_line {
                 vec![(candidate.start_line, candidate.end_line)]

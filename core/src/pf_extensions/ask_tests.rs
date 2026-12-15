@@ -909,13 +909,14 @@ async fn native_ask_scope_rejects_links_to_other_roots_when_supported() {
 
 #[tokio::test]
 async fn ask_citing_a_document_with_a_figure_does_not_create_snapshots() {
+    use crate::pf_extensions::figure::tests::ExcludedImages;
+
     let f = Fixture::new().await;
     let folder = f.a.join("sub");
-    let path = folder.join("report.md");
-    std::fs::write(&path, "Sales rose this quarter. ![Sales chart](chart.png)\n").unwrap();
-    std::fs::write(folder.join("chart.png"), crate::figures::test_png(300, 200, 7)).unwrap();
-    f.service.store.scan(f.a.to_str().unwrap(), |_| {}).unwrap();
+    let images = ExcludedImages::new(&f.service.store, &f.a, &folder);
+    let path = &images.path;
     let key = scoped_key(&f, json!([folder])).await;
+    let key = key["key"].as_str().unwrap();
     let listener = prepare_answer(&f, false).await;
     let call = call_tool(0, "sag2_read", json!({"path":path}));
     let model = tokio::spawn(async move {
@@ -927,7 +928,7 @@ async fn ask_citing_a_document_with_a_figure_does_not_create_snapshots() {
 
     let response = ask(
         &f.url,
-        key["key"].as_str().unwrap(),
+        key,
         json!({"question":"What changed this quarter?", "scope":[path]}),
     )
     .await;
@@ -940,6 +941,7 @@ async fn ask_citing_a_document_with_a_figure_does_not_create_snapshots() {
     assert_eq!(figures[0]["caption"], "Sales chart");
     assert_eq!(figures[0].as_object().unwrap().len(), 2);
     assert_eq!(figures[0]["id"].as_str().unwrap().len(), 16);
+    images.assert_downloads(&f.url, key, figures[0]["id"].as_str().unwrap()).await;
     let snapshots = f.service.data_dir.join(crate::figures::SNAPSHOT_DIRECTORY);
     assert!(!snapshots.exists(), "HTTP ask created snapshots at {snapshots:?}");
     model.await.unwrap();

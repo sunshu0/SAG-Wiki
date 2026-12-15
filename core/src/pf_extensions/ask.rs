@@ -604,14 +604,14 @@ fn spawn_worker(
             return Err(ApiError::stopped());
         }
         execution.tool_scope.validate(&service.store)?;
-        let mut message = output
+        let message = output
             .conversation
             .and_then(|mut c| c.messages.pop())
             .ok_or_else(ask_failed)?;
         tokio::task::spawn_blocking(move || {
             let citations = message
                 .evidence
-                .iter_mut()
+                .iter()
                 .enumerate()
                 .map(|(index, item)| {
                     execution
@@ -629,7 +629,12 @@ fn spawn_worker(
                     if !item.heading.is_empty() {
                         citation["heading"] = json!(item.heading);
                     }
-                    let figures = super::figure::for_citation(&service.store, item);
+                    let figures = super::figure::for_citation(
+                        &service.store,
+                        execution.tool_scope.access(),
+                        item,
+                        &cancel,
+                    );
                     if !figures.figures.is_empty() {
                         citation["figures"] = json!(figures.figures);
                     }

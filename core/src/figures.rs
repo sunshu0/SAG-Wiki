@@ -439,17 +439,16 @@ fn prune_assets(dir: &Path, manifest: &Manifest) {
 
 /// Figures of a converted document that overlap the given 1-based line ranges.
 pub fn manifest_figures(output: &Path, ranges: &[(usize, usize)]) -> Result<Vec<FigureRef>> {
-    manifest_figures_matching(output, ranges, None)
+    manifest_figures_matching(output, ranges, None, |_, _| true)
 }
 
-#[cfg(feature = "pf-extensions")]
-pub(crate) fn manifest_figure(output: &Path, id: &str) -> Option<FigureRef> {
-    manifest_figures_matching(output, &[(1, usize::MAX)], Some(id)).ok()?.pop()
-}
-
-fn manifest_figures_matching(
-    output: &Path, ranges: &[(usize, usize)], id: Option<&str>,
+pub(crate) fn manifest_figures_matching(
+    output: &Path,
+    ranges: &[(usize, usize)],
+    id: Option<&str>,
+    allowed: impl FnMut(&str, &Path) -> bool,
 ) -> Result<Vec<FigureRef>> {
+    let mut allowed = allowed;
     let Some(manifest) = read_manifest(output)? else {
         return Ok(vec![]);
     };
@@ -460,13 +459,14 @@ fn manifest_figures_matching(
     for figure in manifest.figures {
         let within = figure.line == 0
             || ranges.iter().any(|&(start, end)| figure.line >= start && figure.line <= end);
-        if !within || id.is_some_and(|id| id != figure.id) || !asset_name_ok(&figure.asset) || !seen.insert(figure.id.clone()) {
+        if !within || id.is_some_and(|id| id != figure.id) || !asset_name_ok(&figure.asset) || seen.contains(&figure.id) {
             continue;
         }
         let path = asset_path(&dir, &figure.asset);
-        if !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
+        if !allowed(&figure.id, &path) || !fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file()) {
             continue;
         }
+        seen.insert(figure.id.clone());
         let mut caption = figure.caption;
         if caption.trim().is_empty() && figure.line > 0 {
             let lines = document_lines.get_or_insert_with(|| {
@@ -507,19 +507,23 @@ pub fn source_figures(
     ranges: &[(usize, usize)],
     converted: bool,
 ) -> Vec<FigureRef> {
-    source_figures_matching(document, ranges, converted, None, |_| true)
+    source_figures_matching(document, ranges, converted, None, |_| true, |path| {
+        let path = canonical_image_path(path)?;
+        let bytes = fs::metadata(&path)
+            .ok()
+            .filter(|meta| meta.is_file() && meta.len() > 0 && meta.len() <= MAX_FIGURE_BYTES)
+            .and_then(|_| fs::read(&path).ok());
+        Some((path, bytes))
+    })
 }
 
-#[cfg(feature = "pf-extensions")]
-pub(crate) fn source_figure(
-    document: &Path, converted: bool, id: &str, allowed: impl Fn(&Path) -> bool,
-) -> Option<FigureRef> {
-    source_figures_matching(document, &[(1, usize::MAX)], converted, Some(id), allowed).pop()
-}
-
-fn source_figures_matching(
-    document: &Path, ranges: &[(usize, usize)], converted: bool, target: Option<&str>,
-    allowed: impl Fn(&Path) -> bool,
+pub(crate) fn source_figures_matching(
+    document: &Path,
+    ranges: &[(usize, usize)],
+    converted: bool,
+    target: Option<&str>,
+    allowed_id: impl Fn(&str) -> bool,
+    mut read: impl FnMut(&Path) -> Option<(PathBuf, Option<Vec<u8>>)>,
 ) -> Vec<FigureRef> {
     let Some(max_end) = ranges.iter().map(|&(_, end)| end).max().filter(|&end| end > 0) else {
         return vec![];
@@ -562,18 +566,11 @@ fn source_figures_matching(
         }
         for (alt, raw) in found {
             let Some(path) = local_image_candidate(parent, &raw) else { continue };
-            if !allowed(&path) {
+            if !seen_paths.insert(path.clone()) {
                 continue;
             }
-            let Some(path) = canonical_image_path(&path) else { continue };
+            let Some((path, bytes)) = read(&path) else { continue };
             let key = path.to_string_lossy().into_owned();
-            if !seen_paths.insert(key.clone()) {
-                continue;
-            }
-            let bytes = fs::metadata(&path)
-                .ok()
-                .filter(|meta| meta.is_file() && meta.len() > 0 && meta.len() <= MAX_FIGURE_BYTES)
-                .and_then(|_| fs::read(&path).ok());
             if converted {
                 if let Some(bytes) = bytes.as_deref() {
                     if !plausible_size(bytes) {
@@ -581,11 +578,8 @@ fn source_figures_matching(
                     }
                 }
             }
-            let id = match bytes.as_deref() {
-                Some(bytes) => format!("{:x}", Sha256::digest(bytes))[..16].to_owned(),
-                None => format!("{:x}", Sha256::digest(key.as_bytes()))[..16].to_owned(),
-            };
-            if target.is_some_and(|target| target != id) || !seen_ids.insert(id.clone()) {
+            let id = asset_id(bytes.as_deref().unwrap_or(key.as_bytes()));
+            if target.is_some_and(|target| target != id) || !allowed_id(&id) || !seen_ids.insert(id.clone()) {
                 continue;
             }
             let alt_trimmed = alt.trim();
@@ -607,6 +601,10 @@ fn source_figures_matching(
         }
     }
     figures
+}
+
+pub(crate) fn asset_id(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))[..16].to_owned()
 }
 
 /// Local images that a Markdown or HTML passage refers to directly.
