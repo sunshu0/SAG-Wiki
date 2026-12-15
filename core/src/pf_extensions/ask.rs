@@ -604,75 +604,81 @@ fn spawn_worker(
             return Err(ApiError::stopped());
         }
         execution.tool_scope.validate(&service.store)?;
-        let message = output
+        let mut message = output
             .conversation
             .and_then(|mut c| c.messages.pop())
             .ok_or_else(ask_failed)?;
-        let citations = message
-            .evidence
-            .iter()
-            .enumerate()
-            .map(|(index, item)| {
-                execution
-                    .tool_scope
-                    .check_citation(&service.store, item)
-                    .map_err(|_| {
-                        ApiError::new(
-                            StatusCode::FORBIDDEN,
-                            "scope_unavailable",
-                            "原文的访问范围已变化",
-                        )
-                    })?;
-                let mut citation = json!({"n": index + 1, "title": item.title, "path": item.path,
-                    "start_line": item.start_line, "end_line": item.end_line});
-                if !item.heading.is_empty() {
-                    citation["heading"] = json!(item.heading);
+        tokio::task::spawn_blocking(move || {
+            let citations = message
+                .evidence
+                .iter_mut()
+                .enumerate()
+                .map(|(index, item)| {
+                    execution
+                        .tool_scope
+                        .check_citation(&service.store, item)
+                        .map_err(|_| {
+                            ApiError::new(
+                                StatusCode::FORBIDDEN,
+                                "scope_unavailable",
+                                "原文的访问范围已变化",
+                            )
+                        })?;
+                    let mut citation = json!({"n": index + 1, "title": item.title, "path": item.path,
+                        "start_line": item.start_line, "end_line": item.end_line});
+                    if !item.heading.is_empty() {
+                        citation["heading"] = json!(item.heading);
+                    }
+                    let figures = super::figure::for_citation(&service.store, item);
+                    if !figures.figures.is_empty() {
+                        citation["figures"] = json!(figures.figures);
+                    }
+                    Ok(citation)
+                })
+                .collect::<Result<Vec<_>, ApiError>>()?;
+            let mut response = json!({
+                "answer": message.answer, "citations": citations, "model": model,
+                "elapsed_ms": started.elapsed().as_millis() as u64, "sag_version": sag_protocol::BUILD_VERSION
+            });
+            if let Some(mode) = execution.mode {
+                response["mode"] = json!(mode);
+            }
+            if let Some(context) = message.context {
+                let mut usage = serde_json::Map::new();
+                if let Some(input) = context.input_tokens {
+                    usage.insert("prompt_tokens".into(), json!(input));
                 }
-                Ok(citation)
-            })
-            .collect::<Result<Vec<_>, ApiError>>()?;
-        let mut response = json!({
-            "answer": message.answer, "citations": citations, "model": model,
-            "elapsed_ms": started.elapsed().as_millis() as u64, "sag_version": sag_protocol::BUILD_VERSION
-        });
-        if let Some(mode) = execution.mode {
-            response["mode"] = json!(mode);
-        }
-        if let Some(context) = message.context {
-            let mut usage = serde_json::Map::new();
-            if let Some(input) = context.input_tokens {
-                usage.insert("prompt_tokens".into(), json!(input));
+                if let Some(output) = context.output_tokens {
+                    usage.insert("completion_tokens".into(), json!(output));
+                }
+                if let Some(total) = context
+                    .input_tokens
+                    .zip(context.output_tokens)
+                    .and_then(|(a, b)| a.checked_add(b))
+                {
+                    usage.insert("total_tokens".into(), json!(total));
+                }
+                if !usage.is_empty() {
+                    response["usage"] = Value::Object(usage);
+                }
             }
-            if let Some(output) = context.output_tokens {
-                usage.insert("completion_tokens".into(), json!(output));
+            let redaction = execution.byok.as_ref().map(|byok| &byok.redaction);
+            if let Some(redaction) = redaction {
+                redaction.value(&mut response["answer"]);
+                redaction.value(&mut response["citations"]);
+                redaction.value(&mut response["model"]);
             }
-            if let Some(total) = context
-                .input_tokens
-                .zip(context.output_tokens)
-                .and_then(|(a, b)| a.checked_add(b))
-            {
-                usage.insert("total_tokens".into(), json!(total));
-            }
-            if !usage.is_empty() {
-                response["usage"] = Value::Object(usage);
-            }
-        }
-        let redaction = execution.byok.as_ref().map(|byok| &byok.redaction);
-        if let Some(redaction) = redaction {
-            redaction.value(&mut response["answer"]);
-            redaction.value(&mut response["citations"]);
-            redaction.value(&mut response["model"]);
-        }
-        let excerpts: Vec<_> = message.evidence.iter().map(|item| {
-            let text = item.content.as_str();
-            redaction.map_or(std::borrow::Cow::Borrowed(text), |mask| mask.text(text))
-        }).collect();
-        add_excerpts(
-            &mut response,
-            excerpts.iter().map(|text| text.as_ref()),
-            sag_protocol::MAX_RESPONSE as usize,
-        )?;
-        Ok(response)
+            let excerpts: Vec<_> = message.evidence.iter().map(|item| {
+                let text = item.content.as_str();
+                redaction.map_or(std::borrow::Cow::Borrowed(text), |mask| mask.text(text))
+            }).collect();
+            add_excerpts(
+                &mut response,
+                excerpts.iter().map(|text| text.as_ref()),
+                sag_protocol::MAX_RESPONSE as usize,
+            )?;
+            Ok(response)
+        }).await.map_err(|_| ask_failed())?
     })
 }
 
@@ -862,6 +868,11 @@ impl StreamState {
                 self.terminal = Some(match result {
                     Ok(value) => {
                         self.converter.finish(&mut self.pending);
+                        if value["citations"].as_array().is_some_and(|citations| {
+                            citations.iter().any(|citation| citation.get("figures").is_some())
+                        }) {
+                            self.pending.push_back(event("sources", json!({"sources": value["citations"]})));
+                        }
                         event("done", value)
                     }
                     Err(error) => stream_error(error),

@@ -144,6 +144,14 @@ SAG 为每次请求传递 Key 和请求 `scope` 允许的实际目录或单文�
 
 `start_line` 从 1 开始，默认 1。`max_lines` 为 1–400，默认 400。响应返回 `lines`、`start_line`、`end_line`、`total_lines` 和 `next_start_line`。用 `has_more` 和 `next_start_line` 继续分页。每页最多 256 KiB 文本，触发字节上限时 `truncated_by_bytes` 为 `true`。
 
+## 原文图表
+
+启用 `pf-extensions` 时，问答响应的 `citations` 中可能附有 `figures`。每个图表包含 `id`、`caption` 和可选的 `page`。流式问答有图表时会在 `done` 前发出 `sources` 事件，其中的 `sources` 数组包含引用及图表元数据。
+
+<ApiEndpoint method="GET" path="/v1/figure" />
+
+将引用的文档 `path` 和 16 位小写十六进制图表 `id` 作为查询参数。接口根据当前 Key 和索引核对原文，返回不超过 20 MiB 的 PNG、JPEG、WebP 或 GIF。越权返回 403，原文或图表不可用时返回 404。
+
 ## 文件夹
 
 <ApiEndpoint method="GET" path="/v1/folders" />

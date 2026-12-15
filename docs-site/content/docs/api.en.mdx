@@ -144,6 +144,14 @@ Send JSON to `POST /v1/file` with the absolute server `path` of an indexed docum
 
 `start_line` is one-based and defaults to 1. `max_lines` accepts 1–400 and defaults to 400. The response includes `lines`, `start_line`, `end_line`, `total_lines` and `next_start_line`. Use `has_more` and `next_start_line` to continue. A page contains at most 256 KiB of text. When the byte cap limits the page, `truncated_by_bytes` is `true`.
 
+## Figures from source documents
+
+With `pf-extensions` enabled, the `citations` in a Q&A response may carry `figures` containing `id`, `caption`, and an optional `page`. Streamed answers with figures emit a `sources` event before `done`. Its `sources` array contains the citations and their figure metadata.
+
+<ApiEndpoint method="GET" path="/v1/figure" />
+
+Pass the citation's document `path` and the 16-character lowercase hexadecimal figure `id` as query parameters. The endpoint checks the current API key against the indexed document and serves a PNG, JPEG, WebP, or GIF up to 20 MiB. Access outside the key's scope returns 403. An unavailable document or figure returns 404.
+
 ## Folders
 
 <ApiEndpoint method="GET" path="/v1/folders" />

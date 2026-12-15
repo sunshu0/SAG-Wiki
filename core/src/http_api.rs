@@ -34,7 +34,7 @@ use tokio_util::sync::CancellationToken;
 mod access;
 pub(crate) use access::KeyScope;
 #[cfg(feature = "pf-extensions")]
-use crate::pf_extensions::{self, ask, file};
+use crate::pf_extensions::{self, ask, figure, file};
 mod mcp;
 mod web;
 
@@ -655,6 +655,10 @@ async fn handle_http(
                     key: key.clone(), api_enabled: api_enabled.clone(),
                     stop: stop.clone(), disconnected: disconnected.clone(),
                 }).await;
+        }
+        #[cfg(feature = "pf-extensions")]
+        if request.uri().path() == "/v1/figure" {
+            return figure::handle(request, service, access, cancel.clone(), started).await;
         }
         if is_mcp {
             request.headers_mut().remove(hyper::header::AUTHORIZATION);

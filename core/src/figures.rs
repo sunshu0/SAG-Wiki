@@ -439,6 +439,17 @@ fn prune_assets(dir: &Path, manifest: &Manifest) {
 
 /// Figures of a converted document that overlap the given 1-based line ranges.
 pub fn manifest_figures(output: &Path, ranges: &[(usize, usize)]) -> Result<Vec<FigureRef>> {
+    manifest_figures_matching(output, ranges, None)
+}
+
+#[cfg(feature = "pf-extensions")]
+pub(crate) fn manifest_figure(output: &Path, id: &str) -> Option<FigureRef> {
+    manifest_figures_matching(output, &[(1, usize::MAX)], Some(id)).ok()?.pop()
+}
+
+fn manifest_figures_matching(
+    output: &Path, ranges: &[(usize, usize)], id: Option<&str>,
+) -> Result<Vec<FigureRef>> {
     let Some(manifest) = read_manifest(output)? else {
         return Ok(vec![]);
     };
@@ -449,7 +460,7 @@ pub fn manifest_figures(output: &Path, ranges: &[(usize, usize)]) -> Result<Vec<
     for figure in manifest.figures {
         let within = figure.line == 0
             || ranges.iter().any(|&(start, end)| figure.line >= start && figure.line <= end);
-        if !within || !asset_name_ok(&figure.asset) || !seen.insert(figure.id.clone()) {
+        if !within || id.is_some_and(|id| id != figure.id) || !asset_name_ok(&figure.asset) || !seen.insert(figure.id.clone()) {
             continue;
         }
         let path = asset_path(&dir, &figure.asset);
@@ -480,7 +491,7 @@ pub fn manifest_figures(output: &Path, ranges: &[(usize, usize)]) -> Result<Vec<
             caption,
             page: figure.page,
         });
-        if figures.len() >= MAX_PER_CANDIDATE {
+        if id.is_some() || figures.len() >= MAX_PER_CANDIDATE {
             break;
         }
     }
@@ -495,6 +506,20 @@ pub fn source_figures(
     document: &Path,
     ranges: &[(usize, usize)],
     converted: bool,
+) -> Vec<FigureRef> {
+    source_figures_matching(document, ranges, converted, None, |_| true)
+}
+
+#[cfg(feature = "pf-extensions")]
+pub(crate) fn source_figure(
+    document: &Path, converted: bool, id: &str, allowed: impl Fn(&Path) -> bool,
+) -> Option<FigureRef> {
+    source_figures_matching(document, &[(1, usize::MAX)], converted, Some(id), allowed).pop()
+}
+
+fn source_figures_matching(
+    document: &Path, ranges: &[(usize, usize)], converted: bool, target: Option<&str>,
+    allowed: impl Fn(&Path) -> bool,
 ) -> Vec<FigureRef> {
     let Some(max_end) = ranges.iter().map(|&(_, end)| end).max().filter(|&end| end > 0) else {
         return vec![];
@@ -536,7 +561,11 @@ pub fn source_figures(
             found.push((String::new(), capture[1].to_owned()));
         }
         for (alt, raw) in found {
-            let Some(path) = local_image_path(parent, &raw) else { continue };
+            let Some(path) = local_image_candidate(parent, &raw) else { continue };
+            if !allowed(&path) {
+                continue;
+            }
+            let Some(path) = canonical_image_path(&path) else { continue };
             let key = path.to_string_lossy().into_owned();
             if !seen_paths.insert(key.clone()) {
                 continue;
@@ -556,7 +585,7 @@ pub fn source_figures(
                 Some(bytes) => format!("{:x}", Sha256::digest(bytes))[..16].to_owned(),
                 None => format!("{:x}", Sha256::digest(key.as_bytes()))[..16].to_owned(),
             };
-            if !seen_ids.insert(id.clone()) {
+            if target.is_some_and(|target| target != id) || !seen_ids.insert(id.clone()) {
                 continue;
             }
             let alt_trimmed = alt.trim();
@@ -572,7 +601,7 @@ pub fn source_figures(
                     .unwrap_or_default()
             };
             figures.push(FigureRef { id, path: key, caption, page });
-            if figures.len() >= MAX_PER_CANDIDATE {
+            if target.is_some() || figures.len() >= MAX_PER_CANDIDATE {
                 return figures;
             }
         }
@@ -628,6 +657,10 @@ pub fn content_figures(document: &Path, content: &str) -> Vec<FigureRef> {
 }
 
 fn local_image_path(parent: &Path, raw: &str) -> Option<PathBuf> {
+    canonical_image_path(&local_image_candidate(parent, raw)?)
+}
+
+fn local_image_candidate(parent: &Path, raw: &str) -> Option<PathBuf> {
     let raw = raw.trim().trim_matches(['<', '>']);
     let lowered = raw.to_ascii_lowercase();
     if raw.is_empty()
@@ -642,11 +675,14 @@ fn local_image_path(parent: &Path, raw: &str) -> Option<PathBuf> {
     let raw = raw.split(['#', '?']).next().unwrap_or(raw);
     let decoded = percent_decode(raw);
     let candidate = Path::new(&decoded);
-    let path = if candidate.is_absolute() {
+    Some(if candidate.is_absolute() {
         candidate.to_path_buf()
     } else {
         join_relative(parent, &decoded)
-    };
+    })
+}
+
+fn canonical_image_path(path: &Path) -> Option<PathBuf> {
     let path = path.canonicalize().ok()?;
     (path.is_file() && allowed_extension(&path)).then_some(path)
 }

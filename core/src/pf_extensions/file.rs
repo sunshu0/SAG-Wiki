@@ -172,7 +172,7 @@ fn indexed_file(store: &Store, path: &str) -> Result<Option<IndexedFile>, ApiErr
     .map_err(|_| internal())
 }
 
-fn index_path(path: &Path) -> PathBuf {
+pub(super) fn index_path(path: &Path) -> PathBuf {
     let normalized: PathBuf = path.components().collect();
     #[cfg(windows)]
     if let Some(Component::Prefix(prefix)) = normalized.components().next() {
@@ -216,32 +216,35 @@ fn check_index_namespace(granted: Option<&[String]>, path: &Path) -> Result<(), 
     Ok(())
 }
 
-fn read_file(
+pub(super) struct IndexedDocument {
+    pub source: PathBuf,
+    pub output: PathBuf,
+    pub converted: bool,
+    pub display: String,
+}
+
+pub(super) fn resolve_indexed_document(
     store: &Store,
     access: &KeyScope,
-    input: FileRequest,
-    cancel: &CancellationToken,
-    deadline: Instant,
-) -> Result<FilePage, ApiError> {
+    path: &str,
+) -> Result<IndexedDocument, ApiError> {
     let granted = access.validate(store)?;
-    let requested = Path::new(&input.path);
-    if input.path.trim().is_empty()
-        || input.path.contains('\0')
-        || input.path.chars().count() > 4096
+    let requested = Path::new(path);
+    if path.trim().is_empty()
+        || path.contains('\0')
+        || path.chars().count() > 4096
         || !requested.is_absolute()
         || requested
             .components()
             .any(|part| matches!(part, Component::ParentDir))
-        || input.start_line == 0
-        || !(1..=MAX_LINES).contains(&input.max_lines)
     {
-        return Err(ApiError::bad("请提供有效的绝对文档路径及行号范围"));
+        return Err(ApiError::bad("请提供有效的绝对文档路径"));
     }
     // Normalize the spelling without touching unindexed or unauthorized paths.
     let normalized = index_path(requested);
-    let indexed = indexed_file(store, &input.path)?;
+    let indexed = indexed_file(store, path)?;
     let indexed = match (indexed, normalized.to_str()) {
-        (None, Some(path)) if path != input.path => indexed_file(store, path)?,
+        (None, Some(normalized)) if normalized != path => indexed_file(store, normalized)?,
         (indexed, _) => indexed,
     };
     let Some(indexed) = indexed else {
@@ -260,11 +263,9 @@ fn read_file(
     }
     access.check_document(store, source)?;
 
-    if indexed.source.is_none() && crate::docling::is_source(source) {
-        return Err(unreadable());
-    }
+    let converted = indexed.source.is_some();
     let output = Path::new(&indexed.output);
-    let actual_output = if indexed.source.is_some() {
+    let actual_output = if converted {
         if !crate::docling::in_output(output)
             || store
                 .conversion_source(output)
@@ -276,9 +277,17 @@ fn read_file(
         }
         canonical_file(output)?
     } else {
-        actual_source
+        actual_source.clone()
     };
+    Ok(IndexedDocument {
+        source: actual_source,
+        output: actual_output,
+        converted,
+        display: display.to_owned(),
+    })
+}
 
+pub(super) fn open_regular(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -286,7 +295,27 @@ fn read_file(
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
-    let file = options.open(&actual_output).map_err(|error| {
+    options.open(path)
+}
+
+fn read_file(
+    store: &Store,
+    access: &KeyScope,
+    input: FileRequest,
+    cancel: &CancellationToken,
+    deadline: Instant,
+) -> Result<FilePage, ApiError> {
+    if input.start_line == 0 || !(1..=MAX_LINES).contains(&input.max_lines) {
+        access.validate(store)?;
+        return Err(ApiError::bad("请提供有效的绝对文档路径及行号范围"));
+    }
+    let IndexedDocument { source: actual_source, output: actual_output, converted, display } =
+        resolve_indexed_document(store, access, &input.path)?;
+    let source = Path::new(&display);
+    if !converted && crate::docling::is_source(&actual_source) {
+        return Err(unreadable());
+    }
+    let file = open_regular(&actual_output).map_err(|error| {
         if error.kind() == io::ErrorKind::NotFound {
             missing()
         } else {
@@ -308,9 +337,9 @@ fn read_file(
         .unwrap_or("文档")
         .to_owned();
     let mut page = FilePage {
-        path: display.to_owned(),
+        path: display,
         title,
-        converted: indexed.source.is_some(),
+        converted,
         start_line: input.start_line,
         end_line: 0,
         total_lines: 0,
@@ -324,7 +353,7 @@ fn read_file(
 }
 
 #[cfg(windows)]
-fn opened_path(file: &File) -> io::Result<PathBuf> {
+pub(super) fn opened_path(file: &File) -> io::Result<PathBuf> {
     use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::AsRawHandle;
@@ -346,13 +375,13 @@ fn opened_path(file: &File) -> io::Result<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn opened_path(file: &File) -> io::Result<PathBuf> {
+pub(super) fn opened_path(file: &File) -> io::Result<PathBuf> {
     use std::os::fd::AsRawFd;
     std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
 }
 
 #[cfg(target_os = "macos")]
-fn opened_path(file: &File) -> io::Result<PathBuf> {
+pub(super) fn opened_path(file: &File) -> io::Result<PathBuf> {
     use std::os::{fd::AsRawFd, unix::ffi::OsStrExt};
     let mut buffer = [0; libc::PATH_MAX as usize];
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) } == -1 {
@@ -363,7 +392,7 @@ fn opened_path(file: &File) -> io::Result<PathBuf> {
 }
 
 #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
-fn opened_path(_file: &File) -> io::Result<PathBuf> {
+pub(super) fn opened_path(_file: &File) -> io::Result<PathBuf> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "cannot verify opened file",

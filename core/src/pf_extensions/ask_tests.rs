@@ -935,6 +935,11 @@ async fn ask_citing_a_document_with_a_figure_does_not_create_snapshots() {
     let body: Value = response.json().await.unwrap();
     assert_eq!(body["answer"], "Sales rose this quarter [1].");
     assert_eq!(body["citations"][0]["path"], json!(path));
+    let figures = body["citations"][0]["figures"].as_array().unwrap();
+    assert_eq!(figures.len(), 1);
+    assert_eq!(figures[0]["caption"], "Sales chart");
+    assert_eq!(figures[0].as_object().unwrap().len(), 2);
+    assert_eq!(figures[0]["id"].as_str().unwrap().len(), 16);
     let snapshots = f.service.data_dir.join(crate::figures::SNAPSHOT_DIRECTORY);
     assert!(!snapshots.exists(), "HTTP ask created snapshots at {snapshots:?}");
     model.await.unwrap();
