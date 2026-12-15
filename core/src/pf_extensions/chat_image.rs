@@ -173,6 +173,7 @@ pub(super) fn unsupported_model(error: &str) -> bool {
             "only supported by",
             "invalid content_type",
             "invalid content type",
+            "unknown variant `image_url`, expected `text`",
             "不支持",
             "仅支持文本",
         ]

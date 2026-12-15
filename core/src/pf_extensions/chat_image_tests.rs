@@ -151,17 +151,21 @@ async fn image_model_failure_has_fixed_json_and_stream_errors() {
     let key = f.key("images").await;
     let key = key["key"].as_str().unwrap();
     let answer = prepare_answer(&f, false).await;
+    let deepseek = "Failed to deserialize the JSON body into the target type: messages[0].content: unknown variant `image_url`, expected `text`";
+    let cases = [
+        (false, "fixture-private-vision-model does not support image input"),
+        (true, "Invalid content type. image_url is only supported by certain models. fixture-private-vision-model"),
+        (false, deepseek),
+        (true, deepseek),
+    ];
     let model = tokio::spawn(async move {
-        for diagnostic in [
-            "fixture-private-vision-model does not support image input",
-            "Invalid content type. image_url is only supported by certain models. fixture-private-vision-model",
-        ] {
+        for (_, diagnostic) in cases {
             let (mut socket, _) = next_request(&answer).await;
             let body = json!({"error":{"message":diagnostic}}).to_string();
             socket.write_all(format!("HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await.unwrap();
         }
     });
-    for stream in [false, true] {
+    for (stream, _) in cases {
         let response = ask(
             &f.url,
             key,
@@ -172,6 +176,7 @@ async fn image_model_failure_has_fixed_json_and_stream_errors() {
         let body = response.text().await.unwrap();
         assert!(body.contains("image_input_unsupported"));
         assert!(!body.contains("fixture-private-vision-model"));
+        assert!(!body.contains("Failed to deserialize the JSON body"));
         if stream {
             assert!(body.contains(r#""status":400"#));
         }
