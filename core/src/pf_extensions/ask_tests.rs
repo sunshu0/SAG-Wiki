@@ -3,6 +3,9 @@ use super::*;
 #[path = "ask_stream_tests.rs"]
 mod stream_tests;
 
+#[path = "chat_image_tests.rs"]
+mod chat_image_tests;
+
 async fn prepare_answer(fixture: &Fixture, external: bool) -> TcpListener {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());

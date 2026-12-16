@@ -1,5 +1,5 @@
 //! Public v1 contract. Existing fields and their meaning are stable; add fields only.
-use super::scope::ToolScope;
+use super::{chat_image::{self, AskImage}, scope::ToolScope};
 use crate::http_api::{response, ApiError, HttpResponse, KeyScope};
 use crate::{
     models,
@@ -26,6 +26,7 @@ pub(crate) use options::{AskMode, Byok};
 
 pub(crate) struct ApiExecution {
     pub(crate) history: Vec<Message>,
+    pub(crate) image_data: Vec<String>,
     pub(crate) tool_scope: ToolScope,
     /// Streaming requests receive the native query progress here; None drops it.
     pub(crate) events: Option<ProgressEvents>,
@@ -220,7 +221,10 @@ fn clip(text: &str, max: usize) -> String {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct AskRequest {
+    #[serde(default)]
     question: String,
+    #[serde(default)]
+    images: Vec<AskImage>,
     #[serde(default)]
     history: Vec<History>,
     #[serde(default)]
@@ -252,7 +256,10 @@ enum Role {
 
 impl AskRequest {
     fn into_query(&self, id: &str, model: &str) -> Result<(Query, Vec<Message>), ApiError> {
-        let question = self.question.trim();
+        let question = match self.question.trim() {
+            "" if !self.images.is_empty() => "请结合知识库分析图片内容",
+            question => question,
+        };
         if question.is_empty() || question.chars().count() > 2000 {
             return Err(ApiError::bad("question 需为 1–2000 个字符"));
         }
@@ -419,7 +426,7 @@ pub(crate) async fn handle_post(
     let mode = input.mode.take().map(serde_json::from_value::<AskMode>).transpose()
         .map_err(|_| bad_option("mode 需为 fast、standard 或 deep"))?;
     let deadline = started + timeout(configured, mode);
-    let prepared = tokio::time::timeout_at(deadline, prepare(input, mode, &service, access, id))
+    let prepared = tokio::time::timeout_at(deadline, prepare(input, mode, &service, access, id, &cancel))
         .await
         .map_err(|_| ask_timeout())??;
     if prepared.stream {
@@ -450,22 +457,25 @@ async fn read_request(request: Request<Incoming>) -> Result<AskRequest, ApiError
     if !content_type.is_some_and(|value| value.trim().eq_ignore_ascii_case("application/json")) {
         return Err(ApiError::bad("Content-Type 必须为 application/json"));
     }
-    let body = Limited::new(request.into_body(), 256 * 1024)
+    let body = Limited::new(request.into_body(), chat_image::IMAGE_BODY_LIMIT)
         .collect()
         .await
         .map_err(|error| {
             if error.is::<http_body_util::LengthLimitError>() {
-                ApiError::new(
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    "request_too_large",
-                    "请求体过大",
-                )
+                chat_image::too_large()
             } else {
                 ApiError::bad("无法读取请求体")
             }
         })?;
-    let input: AskRequest = serde_json::from_slice(&body.to_bytes())
-        .map_err(|_| ApiError::bad("问答请求格式不正确"))?;
+    let body = body.to_bytes();
+    let input: AskRequest = serde_json::from_slice(&body).map_err(|_| {
+        if body.len() > chat_image::TEXT_BODY_LIMIT {
+            chat_image::too_large()
+        } else {
+            ApiError::bad("问答请求格式不正确")
+        }
+    })?;
+    chat_image::check_body_size(&body, &input.images)?;
     if input.scope.len() > 100 {
         return Err(ApiError::bad("scope 最多包含 100 个路径"));
     }
@@ -478,6 +488,7 @@ async fn prepare(
     service: &Service,
     access: KeyScope,
     id: &str,
+    cancel: &CancellationToken,
 ) -> Result<Prepared, ApiError> {
     {
         let reasoning_effort = input.reasoning_effort.take()
@@ -537,8 +548,13 @@ async fn prepare(
                     "SAG 问答并发已满，请稍后再试",
                 )
             })?;
-        let (tool_scope, permit) = tokio::task::spawn_blocking(move || {
-            Ok::<_, ApiError>((ToolScope::new(access, &store, &paths)?, permit))
+        let images = input.images;
+        let runtime = settings.runtime;
+        let cancel = cancel.clone();
+        let (tool_scope, image_data, permit) = tokio::task::spawn_blocking(move || {
+            let tool_scope = ToolScope::new(access, &store, &paths)?;
+            let image_data = chat_image::prepare(images, &runtime, &cancel)?;
+            Ok::<_, ApiError>((tool_scope, image_data, permit))
         })
         .await
         .map_err(|_| ask_failed())??;
@@ -558,6 +574,7 @@ async fn prepare(
             query,
             execution: ApiExecution {
                 history,
+                image_data,
                 tool_scope,
                 events: None,
                 mode,
@@ -596,6 +613,8 @@ fn spawn_worker(
             .map_err(|error| {
                 if error == NO_KNOWLEDGE_TOOLS {
                     knowledge_tools_not_configured()
+                } else if !execution.image_data.is_empty() && chat_image::unsupported_model(&error) {
+                    chat_image::unsupported_error()
                 } else {
                     ask_failed()
                 }
@@ -780,7 +799,7 @@ fn stream_error(error: ApiError) -> String {
     // Streaming runtime failures use 5xx, with a distinct 504 for the deadline.
     let status = if error.status == StatusCode::GATEWAY_TIMEOUT {
         504
-    } else if error.status.is_server_error() {
+    } else if error.status.is_server_error() || error.code == chat_image::UNSUPPORTED_CODE {
         error.status.as_u16()
     } else {
         503
@@ -1009,6 +1028,7 @@ pub(crate) fn stream_fixture(service: Arc<Service>, deadline: Instant) -> HttpRe
         query,
         execution: ApiExecution {
             history,
+            image_data: vec![],
             tool_scope,
             events: None,
             mode: None,

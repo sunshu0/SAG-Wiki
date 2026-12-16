@@ -1136,6 +1136,8 @@ async fn execute_query(
     let resolved_images = crate::chat_image::resolve(&state.data_dir, &image_ids, &settings.runtime, &|| cancel.is_cancelled())?;
     let images: Vec<_> = resolved_images.iter().map(|image| image.meta.clone()).collect();
     let image_data: Vec<_> = resolved_images.iter().map(|image| image.data_url.clone()).collect();
+    #[cfg(feature = "pf-extensions")]
+    let image_data = api.map_or(image_data, |execution| execution.image_data.clone());
     if let Some(c) = &mut conversation {
         if c.messages.is_empty() && q.question.trim().is_empty() {
             c.title = images

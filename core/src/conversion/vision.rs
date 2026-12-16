@@ -175,6 +175,14 @@ fn photo_dimensions(raw: &[u8]) -> Result<(u32, u32)> {
     Ok((width, height))
 }
 
+/// Prevent the platform conversion fallback on paths that must stay in memory.
+#[cfg(feature = "pf-extensions")]
+pub(crate) fn check_in_memory_photo(raw: &[u8]) -> Result<()> {
+    let (width, height) = photo_dimensions(raw)?;
+    ensure!(u64::from(width) * u64::from(height) <= MAX_PHOTO_PIXELS, "图片像素超过上限");
+    Ok(())
+}
+
 fn decode_photo(raw: &[u8], kind: Kind) -> Result<image::DynamicImage> {
     let format = match kind {
         Kind::Png => image::ImageFormat::Png,

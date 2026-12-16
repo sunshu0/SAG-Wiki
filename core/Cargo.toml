@@ -35,7 +35,7 @@ dirs = "6"
 trash = "5.4"
 tempfile = "3"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
+serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 notify = "8"
 walkdir = "2"

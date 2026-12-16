@@ -1,6 +1,7 @@
 //! Powerfully extensions to the upstream SAG Wiki core.
 
 pub(crate) mod ask;
+pub(crate) mod chat_image;
 pub(crate) mod figure;
 pub(crate) mod file;
 pub(crate) mod query;
