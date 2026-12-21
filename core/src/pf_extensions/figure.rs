@@ -17,7 +17,6 @@ use hyper::{
 use sag_protocol::types::FigureRef;
 use serde::Serialize;
 use std::{
-    collections::HashSet,
     fs,
     io::Read,
     path::{Component, Path, PathBuf},
@@ -259,7 +258,7 @@ fn discover(
         }
         read_asset(store, access, document, path)
     };
-    let mut found = if document.converted {
+    let manifest = if document.converted {
         figures::manifest_figures_matching(output, ranges, id, |id, path| {
             valid_id(id) && read(path).is_some()
         })
@@ -267,23 +266,21 @@ fn discover(
     } else {
         vec![]
     };
-    if (id.is_some() && !found.is_empty()) || found.len() == figures::MAX_PER_CANDIDATE {
-        return found;
+    if id.is_some() && !manifest.is_empty() {
+        return manifest.into_iter().map(|item| item.figure).collect();
     }
-    if document.converted || original_mentions_figures(output) {
-        let seen: HashSet<_> = found.iter().map(|figure| figure.id.as_str()).collect();
-        let linked = figures::source_figures_matching(
+    let linked = if document.converted || original_mentions_figures(output) {
+        figures::source_figures_matching(
             output,
             ranges,
             document.converted,
             id,
-            |id| !seen.contains(id),
             |path| read(path).map(|(actual, data, _)| (actual, Some(data))),
-        );
-        let remaining = figures::MAX_PER_CANDIDATE - found.len();
-        found.extend(linked.into_iter().take(remaining));
-    }
-    found
+        )
+    } else {
+        vec![]
+    };
+    figures::merge_figure_matches(manifest, linked)
 }
 
 pub(super) fn for_citation(

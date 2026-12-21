@@ -127,15 +127,20 @@ async fn http_figure_checks_index_scope_and_asset_type() {
     let mineru_dir = output_dir.join(".sag-mineru-assets");
     fs::create_dir_all(&mineru_dir).unwrap();
     fs::write(mineru_dir.join("chart.png"), &mineru).unwrap();
-    fs::write(
-        &converted_output,
+    let collector = figures::FigureCollector::new(&converted_output).unwrap();
+    let distant = figures::test_png(300, 200, 11);
+    let distant_id = collector.add_bytes(&distant, "png", "Fig. 3.2: Sales", Some(7)).unwrap().unwrap();
+    let text = format!(
         concat!(
-            "![Stray](stray.png)\n",
+            "See Figure 3.2. ![Stray](stray.png)\n",
             "![Unregistered](other/.sag-mineru-assets/stray.png)\n",
             "![FiLe:private](.sag-mineru-assets/chart.png)\n",
+            "{}<!--sag-figure:{}-->\n",
         ),
-    )
-    .unwrap();
+        "\n".repeat(30), distant_id,
+    );
+    fs::write(&converted_output, collector.finalize(&text).unwrap()).unwrap();
+    figures::publish(&converted_output).unwrap();
     let listen = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listen.local_addr().unwrap().port();
     drop(listen);
@@ -183,6 +188,7 @@ async fn http_figure_checks_index_scope_and_asset_type() {
         (first.join("not-indexed.md"), id.as_str(), 404),
         (traversal, id.as_str(), 400),
         (source.clone(), "ABCDEF1234567890", 400),
+        (source.clone(), "0123456789abcdef", 404),
         (source.clone(), svg.as_str(), 404),
         (converted_source.clone(), stray_id.as_str(), 404),
         (converted_source.clone(), unregistered_id.as_str(), 404),
@@ -196,6 +202,9 @@ async fn http_figure_checks_index_scope_and_asset_type() {
     let response = get(&converted_source, &mineru_id).await.unwrap();
     assert_eq!(response.status(), 200);
     assert_eq!(response.bytes().await.unwrap().as_ref(), mineru);
+    let response = get(&converted_source, &distant_id).await.unwrap();
+    assert_eq!(response.status(), 200);
+    assert_eq!(response.bytes().await.unwrap().as_ref(), distant);
     let candidate = Candidate {
         id: 0,
         document_id: 0,
@@ -222,9 +231,11 @@ async fn http_figure_checks_index_scope_and_asset_type() {
         &candidate,
         &CancellationToken::new(),
     );
-    assert_eq!(cited.figures.len(), 1);
+    assert_eq!(cited.figures.len(), 2);
     assert_eq!(cited.figures[0].id, mineru_id);
     assert!(cited.figures[0].caption.is_empty());
+    assert_eq!(cited.figures[1].id, distant_id);
+    assert_eq!(cited.figures[1].page, Some(7));
     service.finish().await.unwrap();
 }
 

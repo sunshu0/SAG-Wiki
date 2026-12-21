@@ -6,8 +6,8 @@
 //! number, strips it, and writes a pending manifest. [`publish`] makes that
 //! manifest current together with the converted text, so a half-finished
 //! conversion never changes what an existing document shows. Retrieval then
-//! attaches the figures that overlap a candidate's line ranges, which lets a
-//! citation show the picture it came from.
+//! attaches figures in or near the cited lines and follows numbered references
+//! to captions elsewhere in the document.
 use anyhow::{ensure, Context, Result};
 use regex::Regex;
 use sag_protocol::types::FigureRef;
@@ -34,6 +34,7 @@ pub const MAX_ASSET_BYTES: u64 = MAX_FIGURE_BYTES;
 const MAX_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_FIGURES: usize = 4_000;
 pub const MAX_PER_CANDIDATE: usize = 12;
+const FIGURE_LINE_WINDOW: usize = 25;
 /// An image that appears this often is page furniture such as a logo, not evidence.
 const REPEATED_DECORATION: usize = 3;
 const MIN_SIDE: u32 = 48;
@@ -61,6 +62,16 @@ static CAPTION_LINE: LazyLock<Regex> = LazyLock::new(|| {
         r"(?i)^(?:#{1,6}\s+)?(?:figure|fig\.?|chart|diagram|scheme|plate|图|插图|附图)\s*[A-Za-z0-9]+(?:[-.]\d+)*(?:\s*[:：.\-—–\s]\s*.*)?$",
     )
     .expect("caption line pattern")
+});
+static FIGURE_LABEL: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(?i)(?:\b(fig(?:ure)?|chart|diagram|scheme|plate)(?:\s+|\.\s*)|(插图|附图|图)\s*)([0-9]+(?:[.-][0-9]+)*)",
+    )
+    .expect("numbered figure label pattern")
+});
+static HTML_CAPTION: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)^<(?:figcaption|h[1-6])\b[^>]*>(.*?)</(?:figcaption|h[1-6])>\s*$")
+        .expect("HTML figure caption pattern")
 });
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -437,29 +448,150 @@ fn prune_assets(dir: &Path, manifest: &Manifest) {
     }
 }
 
-/// Figures of a converted document that overlap the given 1-based line ranges.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct FigureRank {
+    distance: usize,
+    line: usize,
+}
+
+pub(crate) struct FigureMatch {
+    rank: FigureRank,
+    pub(crate) figure: FigureRef,
+}
+
+pub(crate) fn merge_figure_matches(
+    mut manifest: Vec<FigureMatch>,
+    source: Vec<FigureMatch>,
+) -> Vec<FigureRef> {
+    manifest.extend(source);
+    manifest.sort_by_key(|item| item.rank);
+    let mut seen = HashSet::new();
+    manifest
+        .into_iter()
+        .filter_map(|item| seen.insert(item.figure.id.clone()).then_some(item.figure))
+        .take(MAX_PER_CANDIDATE)
+        .collect()
+}
+
+fn line_rank(line: usize, ranges: &[(usize, usize)], window: usize) -> Option<FigureRank> {
+    if line == 0 {
+        // A standalone image represents the whole document and has no position.
+        return Some(FigureRank { distance: 0, line: usize::MAX });
+    }
+    let distance = ranges
+        .iter()
+        .filter(|&&(start, end)| {
+            start <= end && line >= start.saturating_sub(window) && line <= end.saturating_add(window)
+        })
+        .map(|&(start, end)| start.saturating_sub(line).max(line.saturating_sub(end)))
+        .min()?;
+    Some(FigureRank { distance, line })
+}
+
+type FigureLabel = (String, String);
+
+fn figure_labels(text: &str) -> impl Iterator<Item = (usize, FigureLabel)> + '_ {
+    FIGURE_LABEL.captures_iter(text).filter_map(|capture| {
+        let matched = capture.get(0)?;
+        if text[matched.end()..]
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric() || ch.is_numeric() || ch == '_')
+        {
+            return None;
+        }
+        let kind = capture.get(1).or_else(|| capture.get(2))?.as_str().to_ascii_lowercase();
+        let kind = if matches!(kind.as_str(), "fig" | "图") { "figure".to_owned() } else { kind };
+        Some((matched.start(), (kind, capture[3].to_owned())))
+    })
+}
+
+fn read_figure_text(document: &Path) -> Option<String> {
+    let meta = fs::metadata(document).ok()?;
+    if !meta.is_file() || meta.len() > MAX_CAPTION_SCAN_BYTES {
+        return None;
+    }
+    fs::read_to_string(document).ok()
+}
+
+fn cited_figure_labels(lines: &[&str], ranges: &[(usize, usize)]) -> HashSet<FigureLabel> {
+    let mut labels = HashSet::new();
+    for &(start, end) in ranges {
+        if let Some(lines) = lines.get(start.saturating_sub(1)..end.min(lines.len())) {
+            labels.extend(figure_labels(&lines.join("\n")).map(|(_, label)| label));
+        }
+    }
+    labels
+}
+
+fn trim_caption_markup(line: &str) -> &str {
+    let line = line.trim();
+    let text = HTML_CAPTION.captures(line).and_then(|capture| capture.get(1));
+    text.map_or(line, |text| text.as_str())
+        .trim_start_matches('#')
+        .trim()
+        .trim_matches(['*', '_'])
+        .trim()
+}
+
+fn caption_label(caption: &str) -> Option<FigureLabel> {
+    let (offset, label) = figure_labels(trim_caption_markup(caption)).next()?;
+    (offset == 0).then_some(label)
+}
+
+fn reference_rank(
+    line: usize,
+    caption: &str,
+    lines: &[&str],
+    labels: &HashSet<FigureLabel>,
+) -> Option<FigureRank> {
+    if labels.is_empty() {
+        return None;
+    }
+    let label = caption_label(caption)
+        .or_else(|| infer_nearby_caption(lines, line).as_deref().and_then(caption_label))?;
+    labels.contains(&label).then_some(FigureRank { distance: FIGURE_LINE_WINDOW + 1, line })
+}
+
+#[cfg(test)]
 pub fn manifest_figures(output: &Path, ranges: &[(usize, usize)]) -> Result<Vec<FigureRef>> {
-    manifest_figures_matching(output, ranges, None, |_, _| true)
+    Ok(manifest_figures_matching(output, ranges, None, |_, _| true)?
+        .into_iter()
+        .map(|item| item.figure)
+        .collect())
 }
 
 pub(crate) fn manifest_figures_matching(
     output: &Path,
     ranges: &[(usize, usize)],
     id: Option<&str>,
-    allowed: impl FnMut(&str, &Path) -> bool,
-) -> Result<Vec<FigureRef>> {
-    let mut allowed = allowed;
+    mut allowed: impl FnMut(&str, &Path) -> bool,
+) -> Result<Vec<FigureMatch>> {
     let Some(manifest) = read_manifest(output)? else {
         return Ok(vec![]);
     };
     let dir = figure_directory(output)?;
     let mut figures = vec![];
     let mut seen = HashSet::new();
-    let mut document_lines: Option<Vec<String>> = None;
-    for figure in manifest.figures {
-        let within = figure.line == 0
-            || ranges.iter().any(|&(start, end)| figure.line >= start && figure.line <= end);
-        if !within || id.is_some_and(|id| id != figure.id) || !asset_name_ok(&figure.asset) || seen.contains(&figure.id) {
+    let document_text = id.is_none().then(|| read_figure_text(output)).flatten();
+    let lines: Vec<&str> = document_text.as_deref().unwrap_or_default().lines().collect();
+    let labels = cited_figure_labels(&lines, ranges);
+    let window = if id.is_some() { 0 } else { FIGURE_LINE_WINDOW };
+    let mut matches: Vec<_> = manifest
+        .figures
+        .into_iter()
+        .filter(|figure| id.is_none_or(|id| id == figure.id) && asset_name_ok(&figure.asset))
+        .filter_map(|figure| {
+            let rank = line_rank(figure.line, ranges, window)
+                .or_else(|| reference_rank(figure.line, &figure.caption, &lines, &labels))?;
+            Some((rank, figure))
+        })
+        .collect();
+    if id.is_none() {
+        matches.sort_by_key(|(rank, _)| *rank);
+    }
+    for (rank, figure) in matches {
+        if seen.contains(&figure.id) {
             continue;
         }
         let path = asset_path(&dir, &figure.asset);
@@ -469,28 +601,22 @@ pub(crate) fn manifest_figures_matching(
         seen.insert(figure.id.clone());
         let mut caption = figure.caption;
         if caption.trim().is_empty() && figure.line > 0 {
-            let lines = document_lines.get_or_insert_with(|| {
-                if fs::metadata(output).is_ok_and(|meta| meta.len() <= MAX_CAPTION_SCAN_BYTES) {
-                    fs::read_to_string(output)
-                        .map(|text| text.lines().map(str::to_owned).collect())
-                        .unwrap_or_default()
-                } else {
-                    vec![]
-                }
-            });
-            if !lines.is_empty() {
-                let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
-                if let Some(inferred) = infer_nearby_caption(&refs, figure.line) {
-                    caption = inferred;
-                }
-            }
+            let inferred = if id.is_some() {
+                read_figure_text(output).and_then(|text| {
+                    infer_nearby_caption(&text.lines().collect::<Vec<_>>(), figure.line)
+                })
+            } else {
+                infer_nearby_caption(&lines, figure.line)
+            };
+            caption = inferred.unwrap_or_default();
         }
-        figures.push(FigureRef {
+        let figure = FigureRef {
             id: figure.id,
             path: path.to_string_lossy().into_owned(),
             caption,
             page: figure.page,
-        });
+        };
+        figures.push(FigureMatch { rank, figure });
         if id.is_some() || figures.len() >= MAX_PER_CANDIDATE {
             break;
         }
@@ -498,7 +624,7 @@ pub(crate) fn manifest_figures_matching(
     Ok(figures)
 }
 
-/// Local images that a Markdown or HTML source file refers to inside the given 1-based line ranges.
+/// Local images a Markdown or HTML file links near the cited lines or labels elsewhere.
 ///
 /// Chunked candidate text strips image destinations so opaque paths never enter search indexes;
 /// reading the cited source lines recovers those images and infers adjacent captions.
@@ -507,7 +633,18 @@ pub fn source_figures(
     ranges: &[(usize, usize)],
     converted: bool,
 ) -> Vec<FigureRef> {
-    source_figures_matching(document, ranges, converted, None, |_| true, |path| {
+    source_figure_matches(document, ranges, converted)
+        .into_iter()
+        .map(|item| item.figure)
+        .collect()
+}
+
+pub(crate) fn source_figure_matches(
+    document: &Path,
+    ranges: &[(usize, usize)],
+    converted: bool,
+) -> Vec<FigureMatch> {
+    source_figures_matching(document, ranges, converted, None, |path| {
         let path = canonical_image_path(path)?;
         let bytes = fs::metadata(&path)
             .ok()
@@ -522,50 +659,65 @@ pub(crate) fn source_figures_matching(
     ranges: &[(usize, usize)],
     converted: bool,
     target: Option<&str>,
-    allowed_id: impl Fn(&str) -> bool,
     mut read: impl FnMut(&Path) -> Option<(PathBuf, Option<Vec<u8>>)>,
-) -> Vec<FigureRef> {
+) -> Vec<FigureMatch> {
     let Some(max_end) = ranges.iter().map(|&(_, end)| end).max().filter(|&end| end > 0) else {
         return vec![];
     };
-    if !fs::metadata(document).is_ok_and(|meta| meta.is_file() && meta.len() <= MAX_CAPTION_SCAN_BYTES) {
-        return vec![];
-    }
-    let Ok(text) = fs::read_to_string(document) else {
+    let Some(text) = read_figure_text(document) else {
         return vec![];
     };
     let parent = document.parent().unwrap_or_else(|| Path::new("."));
     let lines: Vec<&str> = text.lines().collect();
-    let mut figures: Vec<FigureRef> = vec![];
-    let mut seen_paths = HashSet::new();
-    let mut seen_ids = HashSet::new();
+    let (labels, window) = if target.is_some() {
+        (HashSet::new(), 0)
+    } else {
+        (cited_figure_labels(&lines, ranges), FIGURE_LINE_WINDOW)
+    };
+    let scan_end = if labels.is_empty() { max_end.saturating_add(window) } else { lines.len() };
     let mut fenced = false;
     let mut page: Option<u32> = None;
-    for (index, line) in lines.iter().take(max_end).enumerate() {
-        let trimmed = line.trim_start();
-        if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
-            fenced = !fenced;
-            continue;
-        }
-        if fenced {
-            continue;
-        }
-        if let Some(found) = PAGE_MARKER.captures(line) {
-            page = found[1].parse().ok();
-        }
-        let line_no = index + 1;
-        if !ranges.iter().any(|&(start, end)| line_no >= start && line_no <= end) {
-            continue;
-        }
-        let mut found: Vec<(String, String)> = vec![];
-        for capture in MARKDOWN_IMAGE.captures_iter(line) {
-            found.push((capture[1].to_owned(), capture[2].to_owned()));
-        }
-        for capture in HTML_IMAGE.captures_iter(line) {
-            found.push((String::new(), capture[1].to_owned()));
-        }
-        for (alt, raw) in found {
-            let Some(path) = local_image_candidate(parent, &raw) else { continue };
+    let mut images = lines
+        .iter()
+        .take(scan_end)
+        .enumerate()
+        .filter_map(|(index, &line)| {
+            let trimmed = line.trim_start();
+            if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                fenced = !fenced;
+                return None;
+            }
+            if fenced {
+                return None;
+            }
+            if let Some(found) = PAGE_MARKER.captures(line) {
+                page = found[1].parse().ok();
+            }
+            let line_no = index + 1;
+            let rank = line_rank(line_no, ranges, window);
+            (rank.is_some() || !labels.is_empty()).then_some((line, line_no, page, rank))
+        })
+        .flat_map(|(line, line_no, page, rank)| {
+            let links = |pattern: &'static Regex, alt_group: Option<usize>, path_group: usize| {
+                pattern.captures_iter(line).filter_map(move |capture| {
+                    let alt = alt_group.and_then(|group| capture.get(group));
+                    Some((alt.map_or("", |text| text.as_str()), capture.get(path_group)?.as_str()))
+                })
+            };
+            links(&MARKDOWN_IMAGE, Some(1), 2)
+                .chain(links(&HTML_IMAGE, None, 1))
+                .map(move |(alt, raw)| (line_no, page, rank, alt, raw))
+        })
+        .filter_map(|(line_no, page, rank, alt, raw)| {
+            let rank = rank.or_else(|| reference_rank(line_no, alt, &lines, &labels))?;
+            Some((rank, alt, raw, page))
+        });
+    let mut read_matches = |images: &mut dyn Iterator<Item = (FigureRank, &str, &str, Option<u32>)>| {
+        let mut figures = vec![];
+        let mut seen_paths = HashSet::new();
+        let mut seen_ids = HashSet::new();
+        for (rank, alt, raw, page) in images {
+            let Some(path) = local_image_candidate(parent, raw) else { continue };
             if !seen_paths.insert(path.clone()) {
                 continue;
             }
@@ -579,13 +731,13 @@ pub(crate) fn source_figures_matching(
                 }
             }
             let id = asset_id(bytes.as_deref().unwrap_or(key.as_bytes()));
-            if target.is_some_and(|target| target != id) || !allowed_id(&id) || !seen_ids.insert(id.clone()) {
+            if target.is_some_and(|target| target != id) || !seen_ids.insert(id.clone()) {
                 continue;
             }
             let alt_trimmed = alt.trim();
             let caption = if !alt_trimmed.is_empty() && !alt_trimmed.eq_ignore_ascii_case("image") {
                 clean_caption(alt_trimmed)
-            } else if let Some(inferred) = infer_nearby_caption(&lines, line_no) {
+            } else if let Some(inferred) = infer_nearby_caption(&lines, rank.line) {
                 inferred
             } else if converted {
                 String::new()
@@ -594,13 +746,21 @@ pub(crate) fn source_figures_matching(
                     .map(|value| value.to_string_lossy().into_owned())
                     .unwrap_or_default()
             };
-            figures.push(FigureRef { id, path: key, caption, page });
+            let figure = FigureRef { id, path: key, caption, page };
+            figures.push(FigureMatch { rank, figure });
             if target.is_some() || figures.len() >= MAX_PER_CANDIDATE {
                 return figures;
             }
         }
+        figures
+    };
+    if target.is_some() {
+        read_matches(&mut images)
+    } else {
+        let mut sorted: Vec<_> = images.collect();
+        sorted.sort_by_key(|(rank, _, _, _)| *rank);
+        read_matches(&mut sorted.into_iter())
     }
-    figures
 }
 
 pub(crate) fn asset_id(bytes: &[u8]) -> String {
@@ -714,22 +874,19 @@ fn join_relative(base: &Path, relative: &str) -> PathBuf {
 }
 
 fn infer_nearby_caption(lines: &[&str], line_1based: usize) -> Option<String> {
-    let index = line_1based.checked_sub(1)?;
+    let index = line_1based.checked_sub(1).filter(|&index| index < lines.len())?;
+    let is_image = |line: &str| {
+        line.starts_with("[图片：") || MARKDOWN_IMAGE.is_match(line) || HTML_IMAGE.is_match(line)
+    };
     let is_ignorable = |line: &str| {
         let trimmed = line.trim();
         trimmed.is_empty()
             || PAGE_MARKER.is_match(trimmed)
-            || MARKDOWN_IMAGE.is_match(trimmed)
-            || HTML_IMAGE.is_match(trimmed)
+            || is_image(trimmed)
     };
     let extract = |line: &str| -> Option<String> {
-        let trimmed = line
-            .trim()
-            .trim_start_matches('#')
-            .trim()
-            .trim_matches(|c| c == '*' || c == '_')
-            .trim();
-        if trimmed.len() > 260 || !CAPTION_LINE.is_match(trimmed) {
+        let trimmed = trim_caption_markup(line);
+        if trimmed.len() > 260 || (!CAPTION_LINE.is_match(trimmed) && caption_label(trimmed).is_none()) {
             return None;
         }
         let cleaned = clean_caption(trimmed);
@@ -743,7 +900,7 @@ fn infer_nearby_caption(lines: &[&str], line_1based: usize) -> Option<String> {
             if trimmed.is_empty() || PAGE_MARKER.is_match(trimmed) {
                 continue;
             }
-            return MARKDOWN_IMAGE.is_match(trimmed) || HTML_IMAGE.is_match(trimmed);
+            return is_image(trimmed);
         }
         false
     };
@@ -998,6 +1155,98 @@ mod tests {
         output
     }
 
+    fn write_recall_fixture(
+        document: &Path,
+        mut lines: Vec<String>,
+        images: &[(usize, u8, &str)],
+    ) {
+        let collector = FigureCollector::new(document).unwrap();
+        for &(line, salt, caption) in images {
+            let bytes = test_png(300, 200, salt);
+            let id = collector.add_bytes(&bytes, "png", caption, None).unwrap().unwrap();
+            let filename = format!("fixture-{salt}.png");
+            fs::write(document.with_file_name(&filename), bytes).unwrap();
+            lines[line - 1].push_str(&format!("![{caption}]({filename})<!--sag-figure:{id}-->"));
+        }
+        fs::write(document, collector.finalize(&lines.join("\n")).unwrap()).unwrap();
+        publish(document).unwrap();
+    }
+
+    fn assert_recalled(document: &Path, ranges: &[(usize, usize)], salts: &[u8]) {
+        let expected: Vec<_> = salts.iter().map(|&salt| asset_id(&test_png(300, 200, salt))).collect();
+        for actual in [manifest_figures(document, ranges).unwrap(), source_figures(document, ranges, true)] {
+            let actual: Vec<_> = actual.into_iter().map(|figure| figure.id).collect();
+            assert_eq!(actual, expected);
+        }
+    }
+
+    #[test]
+    fn figure_window_ranks_exact_then_distance_and_respects_both_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let document = output(&dir);
+        let images = [
+            (64, 64, "Outside after"), (63, 63, "Edge after"), (40, 40, "Near after"),
+            (38, 38, "Exact later"), (37, 37, "Exact earlier"), (35, 35, "Near before"),
+            (12, 12, "Edge before"), (11, 11, "Outside before"),
+        ];
+        write_recall_fixture(&document, vec![String::new(); 64], &images);
+        assert_recalled(&document, &[(37, 38)], &[37, 38, 35, 40, 12, 63]);
+        assert_recalled(&document, &[(63, usize::MAX)], &[63, 64, 40, 38]);
+        assert_recalled(&document, &[(1, 1)], &[11, 12]);
+    }
+
+    #[test]
+    fn numbered_references_recover_distant_figures_in_document_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let document = output(&dir);
+        let mut lines = vec!["Other text.".to_owned(); 110];
+        lines[0] = "<!-- source-page:1 -->".into();
+        lines[1] = "See Figure".into();
+        lines[2] = "3.2 and Fig. 1. 参见图 3、图3-1、插图 2、附图 1。".into();
+        lines[3] = "Also see Chart 2, Diagram 4 and Plate 1. Ignore preFigure 8 and Fig. 9x.".into();
+        lines[4] = "An uncited reference to Chart 15.".into();
+        lines[39] = "<!-- source-page:7 -->".into();
+        lines[43].clear();
+        lines[44] = "## **图3 转换过程**".into();
+        lines[67] = "<figcaption>Diagram 4: Circuit</figcaption>".into();
+        lines[68].clear();
+        let images = [
+            (104, 13, "Chart 15: Uncited"), (100, 12, "Figure 9: Suffix decoy"),
+            (97, 11, "Figure 8: Word boundary decoy"), (94, 10, "Figure 1.1: Prefix decoy"),
+            (91, 9, "Figure 10: Prefix decoy"), (87, 8, "附图 1: 附录"),
+            (83, 7, "插图 2: 示例"), (79, 6, "图3-1内部结构"),
+            (75, 5, "Plate 1: Sample"), (69, 4, "Detail"), (60, 3, "Chart 2: Sales"),
+            (51, 2, "FIGURE 1: Overview"), (44, 1, ""), (41, 0, "Fig. 3.2: Response"),
+        ];
+        write_recall_fixture(&document, lines, &images);
+        assert_recalled(&document, &[(2, 4)], &[0, 1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_recalled(&document, &[(3, 3)], &[1, 2, 6, 7, 8]);
+        assert_eq!(source_figures(&document, &[(2, 4)], true)[0].page, Some(7));
+    }
+
+    #[test]
+    fn figure_limit_counts_unique_images_in_rank_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let document = output(&dir);
+        let mut images: Vec<_> = (1..=15).map(|line| (line, line as u8, "Chart")).collect();
+        images.extend([(20, 1, "Exact duplicate"), (21, 16, "Exact new")]);
+        write_recall_fixture(&document, vec![String::new(); 23], &images);
+
+        // Older manifests can contain duplicate entries. The higher ranked copy should win.
+        let mut manifest = read_manifest(&document).unwrap().unwrap();
+        let mut duplicate = manifest.figures[0].clone();
+        duplicate.line = 20;
+        manifest.figures.push(duplicate);
+        fs::write(figure_directory(&document).unwrap().join(MANIFEST), serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert_recalled(&document, &[(20, 21)], &[1, 16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6]);
+        let recorded = manifest_figures_matching(&document, &[(20, 21)], None, |_, _| true).unwrap();
+        let linked = source_figure_matches(&document, &[(20, 21)], true);
+        let combined = merge_figure_matches(recorded, linked);
+        assert_eq!(combined.len(), MAX_PER_CANDIDATE);
+        let unique: HashSet<_> = combined.iter().map(|figure| &figure.id).collect();
+        assert_eq!(unique.len(), MAX_PER_CANDIDATE);
+    }
+
     #[test]
     fn collector_dedupes_assets_and_ignores_tiny_or_stretched_images() {
         let dir = tempfile::tempdir().unwrap();
@@ -1108,10 +1357,10 @@ mod tests {
             .unwrap();
         publish(&output).unwrap();
         let near = manifest_figures(&output, &[(1, 3)]).unwrap();
-        assert_eq!(near.iter().map(|figure| figure.caption.as_str()).collect::<Vec<_>>(), ["First", "Whole"]);
+        assert_eq!(near.iter().map(|figure| figure.caption.as_str()).collect::<Vec<_>>(), ["First", "Whole", "Second"]);
         assert_eq!(near[0].page, Some(1));
         assert!(Path::new(&near[0].path).is_file());
-        let far = manifest_figures(&output, &[(9, 9)]).unwrap();
+        let far = manifest_figures(&output, &[(31, 31)]).unwrap();
         assert_eq!(far.iter().map(|figure| figure.caption.as_str()).collect::<Vec<_>>(), ["Whole"]);
         assert!(manifest_figures(&dir.path().join(".sag-converted/other.md"), &[(1, 9)]).unwrap().is_empty());
     }
@@ -1383,6 +1632,9 @@ mod tests {
         let expected_id = format!("{:x}", Sha256::digest(&fig_bytes))[..16].to_owned();
         assert_eq!(found[0].id, expected_id);
 
-        assert!(source_figures(&doc, &[(10, 12)], true).is_empty(), "fenced code images are skipped");
+        let fenced = source_figures_matching(&doc, &[(10, 12)], true, Some(&expected_id), |path| {
+            Some((path.to_owned(), Some(fig_bytes.clone())))
+        });
+        assert!(fenced.is_empty(), "fenced code images are skipped even in exact ID lookup");
     }
 }

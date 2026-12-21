@@ -3857,7 +3857,7 @@ impl Store {
     }
     /// Adds the pictures that belong to a retrieved passage.
     ///
-    /// A converted document lists the pictures that sit inside the cited lines;
+    /// A converted document lists pictures near the cited lines or named there;
     /// Markdown and HTML name their own local images. Only files inside an
     /// authorized folder are kept, so every path can be loaded by the app later.
     pub fn attach_figures(&self, candidate: &mut Candidate) {
@@ -3866,29 +3866,14 @@ impl Store {
         let converted = crate::docling::in_output(path)
             || self.conversion_source(path).ok().flatten().is_some();
         let found = if converted {
-            let mut figures = crate::figures::manifest_figures(path, &ranges).unwrap_or_default();
-            if figures.len() < crate::figures::MAX_PER_CANDIDATE {
-                let mut seen_ids: HashSet<String> =
-                    figures.iter().map(|figure| figure.id.clone()).collect();
-                let from_source = crate::figures::source_figures(path, &ranges, true);
-                let extra = if from_source.is_empty()
-                    && figures.is_empty()
-                    && !crate::figures::has_manifest(path)
-                {
-                    crate::figures::content_figures(path, &candidate.content)
-                } else {
-                    from_source
-                };
-                for figure in extra {
-                    if figures.len() >= crate::figures::MAX_PER_CANDIDATE {
-                        break;
-                    }
-                    if seen_ids.insert(figure.id.clone()) {
-                        figures.push(figure);
-                    }
-                }
+            let manifest = crate::figures::manifest_figures_matching(path, &ranges, None, |_, _| true)
+                .unwrap_or_default();
+            let linked = crate::figures::source_figure_matches(path, &ranges, true);
+            if manifest.is_empty() && linked.is_empty() && !crate::figures::has_manifest(path) {
+                crate::figures::content_figures(path, &candidate.content)
+            } else {
+                crate::figures::merge_figure_matches(manifest, linked)
             }
-            figures
         } else if text::is_markdown(path)
             || path.extension().is_some_and(|extension| {
                 extension.eq_ignore_ascii_case("html") || extension.eq_ignore_ascii_case("htm")
