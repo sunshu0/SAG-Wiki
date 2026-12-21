@@ -7112,14 +7112,17 @@ while [ ! -f "$(dirname "$0")/release" ]; do sleep 0.02; done
         fs::create_dir_all(output.parent().unwrap()).unwrap();
         let collector = crate::figures::FigureCollector::new(&output).unwrap();
         let id = collector.add_bytes(&crate::figures::test_png(300, 200, 1), "png", "趋势", Some(2)).unwrap().unwrap();
-        let marked = format!("line one\n[图片：趋势]<!--sag-figure:{id}-->\nline three\nline four\n");
+        let marked = format!(
+            "line one\n[图片：趋势]<!--sag-figure:{id}-->\nline three\n{}distant text\n",
+            "\n".repeat(26),
+        );
         fs::write(&output, collector.finalize(&marked).unwrap()).unwrap();
         crate::figures::publish(&output).unwrap();
         let mut near = candidate(&output, "line one", vec![(1, 3)]);
         store.attach_figures(&mut near);
         assert_eq!(near.figures.len(), 1);
         assert_eq!((near.figures[0].caption.as_str(), near.figures[0].page), ("趋势", Some(2)));
-        let mut far = candidate(&output, "line four", vec![(4, 4)]);
+        let mut far = candidate(&output, "distant text", vec![(30, 30)]);
         store.attach_figures(&mut far);
         assert!(far.figures.is_empty());
         // Bridge small internal gaps when the chunker omits a bare image line inside a passage.

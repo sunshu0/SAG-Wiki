@@ -1766,7 +1766,11 @@ fn answers_keep_private_copies_of_the_cited_figures_only() {
     let collector = crate::figures::FigureCollector::new(&output).unwrap();
     let first = collector.add_bytes(&crate::figures::test_png(300, 200, 1), "png", "第一张", Some(1)).unwrap().unwrap();
     let second = collector.add_bytes(&crate::figures::test_png(300, 200, 2), "png", "第二张", Some(2)).unwrap().unwrap();
-    let marked = format!("开头\n[图片：第一张]<!--sag-figure:{first}-->\n\n\n\n\n中间\n[图片：第二张]<!--sag-figure:{second}-->\n结尾\n");
+    let blank_lines = 30;
+    let marked = format!(
+        "开头\n[图片：第一张]<!--sag-figure:{first}-->\n{}中间\n[图片：第二张]<!--sag-figure:{second}-->\n结尾\n",
+        "\n".repeat(blank_lines),
+    );
     std::fs::write(&output, collector.finalize(&marked).unwrap()).unwrap();
     crate::figures::publish(&output).unwrap();
     let candidate = |id: i64, lines: (usize, usize)| Candidate {
@@ -1777,7 +1781,8 @@ fn answers_keep_private_copies_of_the_cited_figures_only() {
     let mut message = Message {
         help: false, images: vec![], image_data: vec![],
         created_at: None, question: "问题".into(), answer: "只引用第一条 [1]。".into(),
-        reasoning: String::new(), reasoning_blocks: vec![], evidence: vec![candidate(1, (1, 3)), candidate(2, (7, 9))], model: "test".into(),
+        reasoning: String::new(), reasoning_blocks: vec![],
+        evidence: vec![candidate(1, (1, 3)), candidate(2, (blank_lines + 3, blank_lines + 5))], model: "test".into(),
         scope: vec![], references: vec![], status: "complete".into(), error: None,
         retrieval_question: "问题".into(), tool_calls: vec![], context: None, note_path: None,
     };
@@ -1794,6 +1799,7 @@ fn answers_keep_private_copies_of_the_cited_figures_only() {
     assert!(Path::new(&cited[0].path).starts_with(data.join("figures")), "cited figures are copied: {}", cited[0].path);
     let uncited = &message.evidence[1].figures;
     assert_eq!(uncited.len(), 1);
+    assert_eq!(uncited[0].id, second);
     assert!(uncited[0].path.contains(".sag-figures"), "uncited figures keep their original path");
 }
 

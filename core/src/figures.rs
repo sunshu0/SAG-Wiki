@@ -739,12 +739,8 @@ pub(crate) fn source_figures_matching(
                 clean_caption(alt_trimmed)
             } else if let Some(inferred) = infer_nearby_caption(&lines, rank.line) {
                 inferred
-            } else if converted {
-                String::new()
             } else {
-                path.file_stem()
-                    .map(|value| value.to_string_lossy().into_owned())
-                    .unwrap_or_default()
+                page.map(|page| format!("第 {page} 页配图")).unwrap_or_default()
             };
             let figure = FigureRef { id, path: key, caption, page };
             figures.push(FigureMatch { rank, figure });
@@ -1593,6 +1589,27 @@ mod tests {
         let found = content_figures(&doc, "![Diagram](../img/diagram.png)");
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].caption, "Diagram");
+    }
+
+    #[test]
+    fn source_figures_without_captions_use_only_the_page_label() {
+        let dir = tempfile::tempdir().unwrap();
+        let document = dir.path().join("report.md");
+        let unpaged = "Storage-target-unpaged_fig1.png";
+        let paged = "Storage-target-page5_fig1.png";
+        fs::write(dir.path().join(unpaged), test_png(300, 200, 1)).unwrap();
+        fs::write(dir.path().join(paged), test_png(300, 200, 2)).unwrap();
+        fs::write(
+            &document,
+            format!("![]({unpaged})\n<!-- source-page:5 -->\n![]({paged})\n"),
+        )
+        .unwrap();
+
+        for converted in [false, true] {
+            let found = source_figures(&document, &[(1, 3)], converted);
+            let captions: Vec<_> = found.iter().map(|figure| (figure.page, figure.caption.as_str())).collect();
+            assert_eq!(captions, [(None, ""), (Some(5), "第 5 页配图")]);
+        }
     }
 
     #[test]
